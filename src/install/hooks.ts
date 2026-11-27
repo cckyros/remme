@@ -1,5 +1,5 @@
 // Lifecycle-hook installation for targets that support it (Claude Code,
-// Devin, Cursor, Codex, OpenCode). JSON-hook entries are identified by the
+// Devin, Cursor, Codex, OpenCode, Antigravity). JSON-hook entries are identified by the
 // "remme-hook" literal in the command, merged into the client's existing
 // hooks config, and removed on uninstall. OpenCode has no JSON hook file —
 // it gets a generated plugin under <config>/plugins/ instead. Foreign hook
@@ -12,7 +12,7 @@ import type { Result } from "./shared.ts";
 const MARK = "remme-hook";
 const TIMEOUT_SEC = 10;
 
-type Platform = "claude" | "devin" | "cursor" | "codex" | "opencode";
+type Platform = "claude" | "devin" | "cursor" | "codex" | "opencode" | "antigravity";
 interface Spec { event: string; matcher?: string; platform: Platform; arg: string }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -25,6 +25,12 @@ function command(spec: Spec): string {
   // survives that runner (verified against codex-cli 0.169.0).
   if (spec.platform === "codex" && process.platform === "win32") {
     return `cmd /c ""${process.execPath}" "${hookPath}" ${tail}"`;
+  }
+  // Antigravity runs hook commands via `cmd /c` on Windows, which does not
+  // unescape `\\` inside quotes (unlike POSIX sh), so avoid JSON.stringify's
+  // backslash doubling on win32.
+  if (spec.platform === "antigravity" && process.platform === "win32") {
+    return `"${process.execPath}" "${hookPath}" ${tail}`;
   }
   return `${JSON.stringify(process.execPath)} ${JSON.stringify(hookPath)} ${tail}`;
 }
@@ -172,6 +178,72 @@ export function installCodexHooks(file: string, dryRun: boolean): Result {
 }
 export function uninstallCodexHooks(file: string, dryRun: boolean): Result {
   return uninstallHooks(file, true, dryRun);
+}
+
+// ---------------------------------------------------------------- Antigravity
+
+const ANTIGRAVITY_HOOK_KEY = "remme";
+const ANTIGRAVITY_PRETOOL_MATCHER = "edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file";
+
+function antigravityHookBlock(): Record<string, unknown> {
+  return {
+    PreToolUse: [
+      {
+        matcher: ANTIGRAVITY_PRETOOL_MATCHER,
+        hooks: [
+          {
+            type: "command",
+            command: command({ event: "PreToolUse", platform: "antigravity", arg: "pretool" }),
+            timeout: TIMEOUT_SEC,
+          },
+        ],
+      },
+    ],
+    PreInvocation: [
+      {
+        type: "command",
+        command: command({ event: "PreInvocation", platform: "antigravity", arg: "prompt" }),
+        timeout: TIMEOUT_SEC,
+      },
+    ],
+  };
+}
+
+/** Antigravity hooks.json maps top-level named hooks to event arrays:
+ *  PreToolUse uses grouped `{matcher, hooks}`, while PreInvocation is flat.
+ *  PostToolUse cannot inject context in Antigravity, so it is not wired. */
+export function installAntigravityHooks(file: string, dryRun: boolean): Result {
+  const raw = read(file);
+  let data: Record<string, unknown> = {};
+  if (raw !== null) {
+    try { data = JSON.parse(raw) as Record<string, unknown>; } catch { return manual(`${file} is not valid JSON — hooks left untouched`); }
+    if (!isObj(data)) return manual(`${file} is not a JSON object — hooks left untouched`);
+  }
+  const existing = data[ANTIGRAVITY_HOOK_KEY];
+  if (existing !== undefined && !JSON.stringify(existing).includes(MARK)) {
+    return manual(`${file}: top-level "${ANTIGRAVITY_HOOK_KEY}" hook exists without ${MARK} — left untouched`);
+  }
+  const nextBlock = antigravityHookBlock();
+  if (existing !== undefined && JSON.stringify(existing) === JSON.stringify(nextBlock)) {
+    return ok(`${file}: remme hooks already configured (idempotent)`);
+  }
+  data[ANTIGRAVITY_HOOK_KEY] = nextBlock;
+  return ok(`${file}: ${write(file, JSON.stringify(data, null, 2) + "\n", dryRun)}`);
+}
+
+export function uninstallAntigravityHooks(file: string, dryRun: boolean): Result {
+  const raw = read(file);
+  if (raw === null) return ok(`${file}: not present`);
+  let data: Record<string, unknown>;
+  try { data = JSON.parse(raw) as Record<string, unknown>; } catch { return manual(`${file} is not valid JSON — hooks left untouched`); }
+  if (!isObj(data)) return ok(`${file}: no remme hooks`);
+  const existing = data[ANTIGRAVITY_HOOK_KEY];
+  if (existing === undefined) return ok(`${file}: no remme hooks`);
+  if (!JSON.stringify(existing).includes(MARK)) {
+    return skipped(`${file}: top-level "${ANTIGRAVITY_HOOK_KEY}" hook has no ${MARK} marker — user-authored, kept`);
+  }
+  delete data[ANTIGRAVITY_HOOK_KEY];
+  return ok(`${file}: removed remme hook block ${write(file, JSON.stringify(data, null, 2) + "\n", dryRun)}`);
 }
 
 // ---------------------------------------------------------------- OpenCode

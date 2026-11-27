@@ -3,7 +3,7 @@
 // JSON response on stdout. Always exits 0 and stays silent on any problem —
 // a hook must never block the agent.
 //
-// Usage: node dist/hook.js remme-hook <prompt|pretool|posttool> [claude|devin|cursor|codex|opencode]
+// Usage: node dist/hook.js remme-hook <prompt|pretool|posttool> [claude|devin|cursor|codex|opencode|antigravity]
 // The "remme-hook" literal is the installer's ownership marker.
 import { loadConfig } from "./config.ts";
 import {
@@ -14,11 +14,14 @@ import {
 const MAX_INPUT = 64_000;
 const SELF_TIMEOUT_MS = 8_000;
 
-type Platform = "claude" | "devin" | "cursor" | "codex" | "opencode";
+type Platform = "claude" | "devin" | "cursor" | "codex" | "opencode" | "antigravity";
 type Event = "prompt" | "pretool" | "posttool";
-const PLATFORMS: readonly string[] = ["claude", "devin", "cursor", "codex", "opencode"];
+const PLATFORMS: readonly string[] = ["claude", "devin", "cursor", "codex", "opencode", "antigravity"];
 
 function detectPlatform(arg: string | undefined): Platform {
+  // Antigravity uses its own hooks.json schema and may run as an extension
+  // inside Devin/VS Code, so an explicit "antigravity" arg wins over host env.
+  if (arg === "antigravity") return "antigravity";
   // The host environment wins over the installed arg: Devin also executes
   // .claude/settings.json hooks, and DEVIN_PROJECT_DIR is set for hook commands.
   if (process.env.DEVIN_PROJECT_DIR) return "devin";
@@ -42,34 +45,48 @@ function readStdin(): Promise<string> {
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
 
-/** Collect candidate file paths and command strings from a tool_input object. */
+/** Collect candidate file paths and command strings from a tool_input or Antigravity toolCall.args object. */
 function toolIO(input: Record<string, unknown>): { paths: string[]; commands: string[] } {
-  const toolInput = isObj(input.tool_input) ? input.tool_input : {};
+  const toolCall = isObj(input.toolCall) ? input.toolCall : undefined;
+  const toolInput = isObj(input.tool_input)
+    ? input.tool_input
+    : (toolCall && isObj(toolCall.args) ? toolCall.args : {});
   const paths: string[] = [];
   const commands: string[] = [];
-  const PATH_KEYS = ["file_path", "filePath", "notebook_path", "path", "filename", "target_file", "file"];
-  const CMD_KEYS = ["command", "cmd", "shell_command", "script"];
+  const PATH_KEYS = [
+    "file_path", "filePath", "notebook_path", "path", "Path", "filename",
+    "target_file", "TargetFile", "file", "AbsolutePath", "DirectoryPath",
+  ];
+  const CMD_KEYS = ["command", "cmd", "shell_command", "script", "CommandLine"];
   for (const [key, value] of Object.entries(toolInput)) {
     if (typeof value === "string") {
       if (PATH_KEYS.includes(key)) paths.push(value);
       if (CMD_KEYS.includes(key)) commands.push(value);
-      // Nested shapes like {file: {path: ...}} are covered by the flat keys above;
-      // arrays of paths (multi-file edits) are handled below.
-      if ((key === "files" || key === "file_paths" || key === "paths") && Array.isArray(value)) {
-        for (const item of value) if (typeof item === "string") paths.push(item);
-      }
+    } else if ((key === "files" || key === "file_paths" || key === "paths") && Array.isArray(value)) {
+      for (const item of value) if (typeof item === "string") paths.push(item);
     }
   }
   return { paths, commands };
 }
 
 function eventName(platform: Platform, event: Event): string {
-  if (event === "prompt") return "UserPromptSubmit";
+  if (event === "prompt") return platform === "antigravity" ? "PreInvocation" : "UserPromptSubmit";
   if (event === "posttool") return platform === "claude" ? "PostToolUseFailure" : "PostToolUse";
   return "PreToolUse";
 }
 
+function noop(platform: Platform, event: Event): void {
+  if (platform !== "antigravity") return;
+  process.stdout.write(event === "pretool" ? '{"decision":"allow"}\n' : "{}\n");
+}
+
 function additionalContext(platform: Platform, name: string, context: string): void {
+  if (platform === "antigravity") {
+    process.stdout.write(JSON.stringify({
+      injectSteps: [{ systemMessage: { systemMessage: context } }],
+    }) + "\n");
+    return;
+  }
   // Cursor output fields are snake_case and top-level; there is no event name.
   if (platform === "cursor") {
     process.stdout.write(JSON.stringify({ additional_context: context }) + "\n");
@@ -81,7 +98,9 @@ function additionalContext(platform: Platform, name: string, context: string): v
 }
 
 function preToolDecision(platform: Platform, reason: string): void {
-  if (platform === "cursor") {
+  if (platform === "antigravity") {
+    process.stdout.write(JSON.stringify({ decision: "deny", reason }) + "\n");
+  } else if (platform === "cursor") {
     process.stdout.write(JSON.stringify({ permission: "deny", user_message: reason, agent_message: reason }) + "\n");
   } else if (platform === "devin" || platform === "opencode") {
     process.stdout.write(JSON.stringify({ decision: "block", reason }) + "\n");
@@ -108,18 +127,23 @@ async function main(): Promise<void> {
   let input: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isObj(parsed)) return;
+    if (!isObj(parsed)) { noop(platform, event); return; }
     input = parsed;
-  } catch { return; }
+  } catch { noop(platform, event); return; }
+
+  // Antigravity PostToolUse only accepts `{}` and cannot inject model context.
+  if (platform === "antigravity" && event === "posttool") { noop(platform, event); return; }
 
   const config = loadConfig();
-  // Cursor sends conversation_id; the rest send session_id.
-  const sessionId = str(input.session_id) ?? str(input.conversation_id) ?? "unknown";
-  const roots = Array.isArray(input.workspace_roots) ? input.workspace_roots : [];
+  // Cursor sends conversation_id; Antigravity sends conversationId; the rest send session_id.
+  const sessionId = str(input.session_id) ?? str(input.conversation_id) ?? str(input.conversationId) ?? "unknown";
+  const roots = Array.isArray(input.workspace_roots)
+    ? input.workspace_roots
+    : (Array.isArray(input.workspacePaths) ? input.workspacePaths : []);
   const cwd = str(input.cwd) ?? str(roots[0])
     ?? process.env.DEVIN_PROJECT_DIR ?? process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
   const entries = warningsForHook(config);
-  if (!entries.length) return;
+  if (!entries.length) { noop(platform, event); return; }
 
   const state = loadHookState(config);
   const session = sessionOf(state, sessionId);
@@ -133,9 +157,9 @@ async function main(): Promise<void> {
     // Cursor's beforeSubmitPrompt can only continue/block — it cannot inject
     // context, so prompt warnings are not wired for it.
     if (platform === "cursor") return;
-    const text = str(input.prompt) ?? "";
+    const text = str(input.prompt) ?? str(input.lastUserInput) ?? "";
     const hits = fresh(matchWarnings(entries, { text, cwd }), ctxSeen);
-    if (!hits.length) return;
+    if (!hits.length) { noop(platform, event); return; }
     for (const h of hits) { session.ctx.push(h.path); dirty = true; }
     session.updatedAt = new Date().toISOString();
     additionalContext(platform, eventName(platform, event), formatWarnings(hits));
@@ -143,7 +167,7 @@ async function main(): Promise<void> {
     // Commands match triggerCommands and detached keywords only — loose
     // keyword substring flooded warnings with path-embedded false hits.
     const hits = fresh(matchWarnings(entries, { paths, commands, cwd }), blkSeen);
-    if (!hits.length) return;
+    if (!hits.length) { noop(platform, event); return; }
     for (const h of hits) { session.blk.push(h.path); dirty = true; }
     session.updatedAt = new Date().toISOString();
     preToolDecision(platform, formatBlockReason(hits));

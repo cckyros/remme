@@ -12,7 +12,10 @@ function sandbox() {
   const project = join(root, "project");
   mkdirSync(home, { recursive: true });
   mkdirSync(project, { recursive: true });
-  const env = { ...process.env, HOME: home, USERPROFILE: home, REMME_CONFIG: join(root, "config.json") };
+  const minimalPath = process.platform === "win32"
+    ? join(process.env.SystemRoot ?? "C:\\Windows", "System32")
+    : "/usr/bin:/bin";
+  const env = { ...process.env, PATH: minimalPath, HOME: home, USERPROFILE: home, REMME_CONFIG: join(root, "config.json") };
   const cli = (args: string[]) => {
     const r = spawnSync(process.execPath, ["dist/cli.js", ...args, "--dir", project], { env, encoding: "utf8" });
     return { code: r.status, out: `${r.stdout}${r.stderr}` };
@@ -22,13 +25,13 @@ function sandbox() {
 
 const json = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 
-test("install targets: 22 targets in native, skill and plugin kinds", () => {
+test("install targets: 23 targets in native, skill and plugin kinds", () => {
   const { cli, done } = sandbox();
   try {
     const lines = cli(["targets"]).out.trim().split("\n");
-    assert.equal(lines.length, 22);
+    assert.equal(lines.length, 23);
     const kinds = lines.map((line) => line.trim().split(/\s+/)[1]);
-    assert.equal(kinds.filter((k) => k === "native").length, 8);
+    assert.equal(kinds.filter((k) => k === "native").length, 9);
     assert.equal(kinds.filter((k) => k === "skill").length, 4);
     assert.equal(kinds.filter((k) => k === "plugin").length, 10);
   } finally { done(); }
@@ -325,6 +328,57 @@ test("opencode plugin: execute.before forwards to hook.js, throws once per sessi
     process.env.HOME = prevEnv.HOME; process.env.USERPROFILE = prevEnv.USERPROFILE; process.env.REMME_CONFIG = prevEnv.REMME_CONFIG;
     done();
   }
+});
+
+test("install --hooks: antigravity writes named-hook hooks.json + global mcp_config.json and preserves foreign hooks", () => {
+  const { home, project, cli, done } = sandbox();
+  try {
+    const hooksFile = join(home, ".gemini", "config", "hooks.json");
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+    writeFileSync(hooksFile, JSON.stringify({
+      "stop-check": { Stop: [{ type: "command", command: "node stop.mjs" }] },
+    }));
+
+    const r = cli(["install", "--target", "antigravity", "--hooks", "--scope", "global"]);
+    assert.equal(r.code, 0, r.out);
+    const mcp = json(join(home, ".gemini", "config", "mcp_config.json"));
+    assert.equal(isAbsolute(mcp.mcpServers.remme.args[0]), true);
+    assert.equal(mcp.mcpServers.remme.args[1], "mcp");
+
+    const hooks = json(hooksFile);
+    assert.ok(hooks["stop-check"]);
+    assert.equal(hooks.hooks, undefined);
+    assert.equal(hooks.remme.PreToolUse.length, 1);
+    assert.match(hooks.remme.PreToolUse[0].matcher, /edit_file/);
+    assert.match(hooks.remme.PreToolUse[0].hooks[0].command, /remme-hook pretool antigravity/);
+    if (process.platform === "win32") {
+      assert.equal(hooks.remme.PreToolUse[0].hooks[0].command.includes("\\\\"), false);
+    }
+    assert.equal(hooks.remme.PreInvocation.length, 1);
+    assert.equal(hooks.remme.PreInvocation[0].hooks, undefined);
+    assert.match(hooks.remme.PreInvocation[0].command, /remme-hook prompt antigravity/);
+
+    // Idempotent.
+    const again = cli(["install", "--target", "antigravity", "--hooks", "--scope", "global"]);
+    assert.match(again.out, /already configured \(idempotent\)/);
+
+    // Uninstall removes only remme, preserving foreign named hooks.
+    assert.equal(cli(["uninstall", "--target", "antigravity", "--scope", "global"]).code, 0);
+    const after = json(hooksFile);
+    assert.equal(after.remme, undefined);
+    assert.ok(after["stop-check"]);
+
+    // Project scope installs .agents/hooks.json without failing.
+    const projRun = cli(["install", "--target", "antigravity", "--hooks"]);
+    assert.equal(projRun.code, 0, projRun.out);
+    assert.ok(existsSync(join(project, ".agents", "hooks.json")));
+
+    // User-authored top-level "remme" hook without remme-hook marker is never overwritten.
+    writeFileSync(hooksFile, JSON.stringify({ remme: { Stop: [{ type: "command", command: "my-custom" }] } }));
+    const manualRun = cli(["install", "--target", "antigravity", "--hooks", "--scope", "global"]);
+    assert.match(manualRun.out, /\[manual\] Antigravity/);
+    assert.deepEqual(json(hooksFile).remme, { Stop: [{ type: "command", command: "my-custom" }] });
+  } finally { done(); }
 });
 
 test("install: unknown target and missing --target fail with a clear message", () => {

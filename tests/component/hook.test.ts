@@ -190,6 +190,60 @@ test("hook pretool (opencode): plugin payload gets devin-style block decision", 
   } finally { done(); }
 });
 
+test("hook (antigravity): camelCase payload, PreToolUse deny/allow, PreInvocation injectSteps, ignores DEVIN_PROJECT_DIR", () => {
+  const { project, hook, writeMemory, done } = sandbox();
+  try {
+    writeMemory("p.md", pitfall);
+    const env = { DEVIN_PROJECT_DIR: project };
+    const preInput = {
+      conversationId: "ag-1",
+      workspacePaths: [project],
+      cwd: project,
+      hookEventName: "PreToolUse",
+      toolCall: { id: "t1", name: "edit_file", args: { Path: join(project, "src", "db.ts") } },
+    };
+    const first = hook(["pretool", "antigravity"], preInput, env);
+    assert.equal(first.code, 0, first.err);
+    const decision = JSON.parse(first.out);
+    assert.equal(decision.decision, "deny");
+    assert.match(decision.reason, /memory_read\("2026-11\/p\.md"\)/);
+    // Same session retry returns explicit allow.
+    assert.deepEqual(JSON.parse(hook(["pretool", "antigravity"], preInput, env).out), { decision: "allow" });
+    // CommandLine arg in run_command also matches in a new session.
+    const cmdHit = hook(["pretool", "antigravity"], {
+      conversationId: "ag-2",
+      workspacePaths: [project],
+      toolCall: { id: "t2", name: "run_command", args: { CommandLine: "git commit -m x <<EOF" } },
+    }, env);
+    assert.equal(JSON.parse(cmdHit.out).decision, "deny");
+    // Unrelated tool call returns explicit allow.
+    const miss = hook(["pretool", "antigravity"], {
+      conversationId: "ag-3",
+      workspacePaths: [project],
+      toolCall: { id: "t3", name: "edit_file", args: { Path: join(project, "src", "other.ts") } },
+    }, env);
+    assert.deepEqual(JSON.parse(miss.out), { decision: "allow" });
+    // PreInvocation uses lastUserInput and emits nested systemMessage injectSteps once per session.
+    const promptInput = {
+      conversationId: "ag-4",
+      workspacePaths: [project],
+      hookEventName: "PreInvocation",
+      lastUserInput: "why does heredoc fail?",
+    };
+    const promptHit = hook(["prompt", "antigravity"], promptInput, env);
+    const promptOut = JSON.parse(promptHit.out);
+    assert.equal(Array.isArray(promptOut.injectSteps), true);
+    assert.match(promptOut.injectSteps[0].systemMessage.systemMessage, /memory_read\("2026-11\/p\.md"\)/);
+    // Subsequent invocation in same conversation deduplicates cleanly with `{}`.
+    assert.deepEqual(JSON.parse(hook(["prompt", "antigravity"], promptInput, env).out), {});
+    // PostToolUse always returns `{}` for Antigravity.
+    assert.deepEqual(JSON.parse(hook(["posttool", "antigravity"], { conversationId: "ag-5", cwd: project }, env).out), {});
+    // Fails open with valid JSON on malformed stdin.
+    assert.deepEqual(JSON.parse(hook(["pretool", "antigravity"], "{bad", env).out), { decision: "allow" });
+    assert.deepEqual(JSON.parse(hook(["prompt", "antigravity"], "{bad", env).out), {});
+  } finally { done(); }
+});
+
 test("hook pretool: keywords embedded in paths do not block; detached keywords do", () => {
   const { project, hook, writeMemory, done } = sandbox();
   try {

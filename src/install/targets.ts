@@ -1,4 +1,4 @@
-// Install targets: 22 agents in three kinds, the same grouping as
+// Install targets: 23 agents in three kinds, the same grouping as
 // goal-acceptance. native = writes the agent's MCP config (and skill);
 // skill = copies the skill and gives MCP guidance; plugin = materializes the
 // Agent Plugins package (~/.remme/plugin) and registers it with the client.
@@ -13,8 +13,8 @@ import {
   ok, pluginReady, read, removeBlock, runCli, setJson, skipped, stdioEntry, uninstallSkill, upsertBlock, write,
 } from "./shared.ts";
 import {
-  installClaudeHooks, installCodexHooks, installCursorHooks, installDevinHooks, installOpenCodePlugin,
-  uninstallClaudeHooks, uninstallCodexHooks, uninstallCursorHooks, uninstallDevinHooks, uninstallOpenCodePlugin,
+  installAntigravityHooks, installClaudeHooks, installCodexHooks, installCursorHooks, installDevinHooks, installOpenCodePlugin,
+  uninstallAntigravityHooks, uninstallClaudeHooks, uninstallCodexHooks, uninstallCursorHooks, uninstallDevinHooks, uninstallOpenCodePlugin,
 } from "./hooks.ts";
 import type { Ctx, Kind, Result } from "./shared.ts";
 
@@ -206,6 +206,36 @@ const reasonix: Target = {
   uninstall(c) {
     if (c.scope === "project") return combine([dropJson(proj(c, ".mcp.json"), ["mcpServers", name], c.dryRun), ok(mcpFileNote), ok(KEEP_SHARED)]);
     return combine([removeBlock(join(reasonixHome(c.home), "config.toml"), TOML_START, TOML_END, c.dryRun), ok(KEEP_SHARED)]);
+  },
+};
+
+const antigravity: Target = {
+  id: "antigravity", kind: "native", label: "Antigravity", scope: "both",
+  install(c) {
+    const hookFile = c.scope === "global"
+      ? join(c.home, ".gemini", "config", "hooks.json")
+      : proj(c, ".agents", "hooks.json");
+    const mcpResult = c.scope === "global"
+      ? setJson(join(c.home, ".gemini", "config", "mcp_config.json"), ["mcpServers", name], claudeEntry(), c.dryRun)
+      : ok("Antigravity MCP is global-only — run with --scope global to configure ~/.gemini/config/mcp_config.json");
+    return combine([
+      mcpResult,
+      installSkill(sharedSkill(c), c.dryRun),
+      c.hooks ? installAntigravityHooks(hookFile, c.dryRun) : ok(HOOKS_NOTE),
+    ]);
+  },
+  uninstall(c) {
+    const hookFile = c.scope === "global"
+      ? join(c.home, ".gemini", "config", "hooks.json")
+      : proj(c, ".agents", "hooks.json");
+    const mcpResult = c.scope === "global"
+      ? dropJson(join(c.home, ".gemini", "config", "mcp_config.json"), ["mcpServers", name], c.dryRun)
+      : ok("Antigravity MCP is global-only (run with --scope global to remove)");
+    return combine([
+      mcpResult,
+      ok(KEEP_SHARED),
+      uninstallAntigravityHooks(hookFile, c.dryRun),
+    ]);
   },
 };
 
@@ -420,7 +450,7 @@ const other: Target = {
 };
 
 export const targets: Target[] = [
-  claude, codex, opencode, qwen, reasonix, kilo, workbuddy, devin,
+  claude, codex, opencode, qwen, reasonix, kilo, workbuddy, devin, antigravity,
   trae, pi, omp, dsh,
   copilot, cursor, kiro, openclaw, hermes, vscode, chatgptCodex, grok, nanoclaw, other,
 ];
