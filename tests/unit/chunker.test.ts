@@ -202,3 +202,25 @@ test("chunkMarkdown: default maxChars is 1800", () => {
 test("chunkMarkdown: invalid cap throws RangeError", () => {
   for (const cap of [0, -1, 1.5, NaN, Infinity]) assert.throws(() => chunkMarkdown("abc", defaultMetadata, cap), RangeError);
 });
+
+test("parseMarkdown/renderMarkdown: orchestration context and completion evidence round trip", () => {
+  const rendered = renderMarkdown("Verified auth migration", {
+    knowledgeType: "solution",
+    status: "verified",
+    runId: "run-42",
+    taskId: "task-auth",
+    outcome: "succeeded",
+    filesModified: ["src/auth.ts", "tests/auth.test.ts"],
+    evidenceRef: "npm test (42 passed)",
+  }, "codex");
+  const parsed = parseMarkdown(rendered);
+  assert.equal(parsed.metadata.runId, "run-42");
+  assert.equal(parsed.metadata.taskId, "task-auth");
+  assert.equal(parsed.metadata.outcome, "succeeded");
+  assert.deepEqual(parsed.metadata.filesModified, ["src/auth.ts", "tests/auth.test.ts"]);
+  assert.equal(parsed.metadata.evidenceRef, "npm test (42 passed)");
+
+  // Invalid outcome values in hand-edited frontmatter are ignored safely.
+  const badOutcome = parseMarkdown("---\noutcome: \"maybe\"\n---\nbody\n");
+  assert.equal(badOutcome.metadata.outcome, undefined);
+});

@@ -5,7 +5,7 @@ description: "Recall and save cross-agent memories with remme: search past decis
 <!-- remme:skill -->
 # remme memory skill
 
-Use the `remme` MCP tools (memory_search, memory_write, memory_update, memory_promote, memory_link, memory_read, memory_list) for durable, reusable knowledge.
+Use the `remme` MCP tools (memory_search, memory_write, memory_update, memory_promote, memory_link, memory_read, memory_list) for durable, reusable knowledge, and (agent_send, agent_check, agent_reply) for short-term cross-agent handoffs and coordination.
 
 ## remme memory rules
 
@@ -38,6 +38,13 @@ remme is a local memory shared by all your agents. Markdown files are the source
 
 - When a candidate is confirmed, call memory_promote (status "confirmed" or "verified").
 - Connect related memories with memory_link using derived_from, supports, corrects, supersedes, verifies, or related_to.
+- When working inside a multi-agent run or task, include optional runId, taskId, outcome ("succeeded" | "failed"), filesModified, and evidenceRef on durable memories so decisions and verification evidence stay linked.
+
+### Cross-agent short-term mailbox (agent_send / agent_check / agent_reply)
+
+- Use agent_send / agent_check / agent_reply for short-term collaboration (handoff, question, status, worker_done) across concurrent agents.
+- Mailbox messages are short-term (TTL-expiring in SQLite + inbox-index.json) and never written to memory/*.md; only call memory_write when an outcome or decision deserves durable retention.
+- Use peek=true on agent_check to inspect without consuming; ack=true or ackIds to mark messages handled.
 
 ### Safety
 

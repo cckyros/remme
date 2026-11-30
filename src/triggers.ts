@@ -222,7 +222,7 @@ export function warningsForHook(config: Config): WarningEntry[] {
 
 // ---------------------------------------------------------------- session state
 
-export interface SessionState { ctx: string[]; blk: string[]; updatedAt: string; }
+export interface SessionState { ctx: string[]; blk: string[]; mail?: string[]; updatedAt: string; }
 interface StateFile { sessions: Record<string, SessionState>; }
 
 export function statePath(config: Config): string {

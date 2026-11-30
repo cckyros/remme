@@ -5,6 +5,8 @@ import { loadConfig, ensureConfigDirs } from "./config.ts";
 import { MemoryDatabase } from "./database.ts";
 import { embed } from "./embedding.ts";
 import { getImporter, availableImporters } from "./importer/registry.ts";
+import { resolveOrchestrationEnv } from "./tools.ts";
+import { canonicalAgent, projectNameOf } from "./mailbox.ts";
 import type { ImportOptions } from "./importer/base.ts";
 import { targets } from "./install/targets.ts";
 import type { Ctx } from "./install/shared.ts";
@@ -16,7 +18,7 @@ const flag = (name: string) => { const i = process.argv.indexOf(`--${name}`); re
 const target = flag("target") ?? "";
 const context: Ctx = { dir: flag("dir") ?? process.cwd(), home: homedir(), scope: flag("scope") === "global" ? "global" : "project", dryRun: process.argv.includes("--dry-run"), hooks: process.argv.includes("--hooks") };
 if (command === "mcp") await runMcp();
-else if (command === "reindex" || command === "status") { const config = loadConfig(); ensureConfigDirs(config); const db = new MemoryDatabase(config); db.sync(); console.log(command === "status" ? JSON.stringify({ database: config.dbPath, memoryDir: config.memoryDir, chunks: db.rows().length }) : "reindexed"); db.close(); }
+else if (command === "reindex" || command === "status") { const config = loadConfig(); ensureConfigDirs(config); const db = new MemoryDatabase(config); db.sync(); const me = config.agent !== "unknown" ? canonicalAgent(config.agent) : "unknown"; const cwdProj = projectNameOf(process.cwd()); const envRun = resolveOrchestrationEnv().runId; const alsoTo = [...(cwdProj ? [`project:${cwdProj}`] : []), ...(envRun ? [`run:${envRun}`] : [])]; console.log(command === "status" ? JSON.stringify({ database: config.dbPath, memoryDir: config.memoryDir, chunks: db.rows().length, unreadMessages: db.countUnreadMessages(me, alsoTo, new Date().toISOString(), cwdProj || undefined) }) : "reindexed"); db.close(); }
 else if (command === "init") { const config = loadConfig(); ensureConfigDirs(config); console.log(JSON.stringify(config, null, 2)); console.log("\n--- Recommended AGENTS.md rules ---"); console.log(memoryRules); }
 else if (command === "targets") { for (const t of targets) console.log(`${t.id.padEnd(14)} ${t.kind.padEnd(7)} ${t.scope.padEnd(8)} ${t.label}`); }
 else if (command === "install" || command === "uninstall") {

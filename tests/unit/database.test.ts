@@ -60,7 +60,7 @@ test("constructor: versioned migration repairs stale FTS and vector rows", (t) =
     assert.equal(reopened.db.prepare("SELECT rowid FROM memory_vec WHERE rowid = ?").get(999n), undefined);
     reopened.db.prepare("INSERT INTO memory_fts(memory_fts,rank) VALUES ('integrity-check',1)").run();
     assert.ok(reopened.insertChunk(join(config.memoryDir, "new.md"), chunk("newphrase"), "new") > 800);
-    assert.equal(reopened.db.pragma("user_version", { simple: true }), 3);
+    assert.equal(reopened.db.pragma("user_version", { simple: true }), 4);
   } finally { reopened.close(); }
 });
 
@@ -255,10 +255,32 @@ test("searchText: filters applied before limit", (t) => {
   assert.equal(db.searchText("中文", filters, 1)[0].row.project, "wanted");
 });
 
-test("searchText: non-matching tag filter returns empty", (t) => {
+test("searchText: long whitespace-free CJK query is segmented into bigrams for OR recall", (t) => {
   const { db, config } = fixture(t);
-  db.insertChunk(join(config.memoryDir, "a.md"), chunk("needlephrase"), "h1");
-  assert.deepEqual(db.searchText("needlephrase", { tags: ["exa"] }), []);
+  db.insertChunk(join(config.memoryDir, "a.md"), chunk("Mailbox 广播消费 bug 与 per-recipient delivery 设计"), "h1");
+  db.insertChunk(join(config.memoryDir, "b.md"), chunk("unrelated content"), "h2");
+  // The verbatim query string "多Agent信箱广播消费" does not appear in the doc —
+  // only via CJK bigram segmentation (信箱/广播/消费) can it recall.
+  const results = db.searchText("多Agent信箱广播消费");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].row.path, join(config.memoryDir, "a.md"));
+  assert.ok(results[0].score > 0 && results[0].score <= 1);
+});
+
+test("searchText: CJK segmentation ranks fuller coverage first", (t) => {
+  const { db, config } = fixture(t);
+  db.insertChunk(join(config.memoryDir, "a.md"), chunk("信箱广播消费都在"), "h1");
+  db.insertChunk(join(config.memoryDir, "b.md"), chunk("只有信箱"), "h2");
+  const results = db.searchText("信箱广播消费");
+  assert.equal(results.length, 2);
+  assert.equal(results[0].row.path, join(config.memoryDir, "a.md"));
+  assert.ok(results[0].score > results[1].score);
+});
+
+test("searchText: pure latin multi-token queries still use FTS path", (t) => {
+  const { db, config } = fixture(t);
+  db.insertChunk(join(config.memoryDir, "a.md"), chunk("sqlite wal mode enabled"), "h1");
+  assert.equal(db.searchText("sqlite wal").length, 1);
 });
 
 // ============================================================
@@ -612,4 +634,121 @@ test("import recovery: second process owns claim until exit", async (t) => {
   const recovered = new MemoryDatabase(config);
   try { assert.equal((recovered.importStatus("child")[0] as { status: string }).status, "interrupted"); }
   finally { recovered.close(); }
+});
+
+// ============================================================
+// orchestration metadata & short-term agent_messages mailbox
+// ============================================================
+
+test("memory_chunks: indexes and filters by runId, taskId and outcome", (t) => {
+  const { db, config } = fixture(t);
+  const p1 = join(config.memoryDir, "run-ok.md");
+  const p2 = join(config.memoryDir, "run-fail.md");
+  writeFileSync(p1, renderMarkdown("orchestration alpha passed", { runId: "r1", taskId: "t1", outcome: "succeeded", filesModified: ["src/a.ts"], evidenceRef: "test#1" }, "claude"));
+  writeFileSync(p2, renderMarkdown("orchestration alpha failed", { runId: "r1", taskId: "t2", outcome: "failed", filesModified: ["src/b.ts"], evidenceRef: "test#2" }, "codex"));
+  db.indexFile(p1);
+  db.indexFile(p2);
+
+  assert.equal(db.searchText("orchestration", { runId: "r1" }).length, 2);
+  const ok = db.searchText("orchestration", { runId: "r1", taskId: "t1", outcome: "succeeded" });
+  assert.equal(ok.length, 1);
+  assert.equal(ok[0].row.run_id, "r1");
+  assert.equal(ok[0].row.task_id, "t1");
+  assert.equal(ok[0].row.outcome, "succeeded");
+  assert.deepEqual(JSON.parse(ok[0].row.files_modified), ["src/a.ts"]);
+  assert.equal(ok[0].row.evidence_ref, "test#1");
+  assert.equal(db.listPaths({ outcome: "failed" }).length, 1);
+});
+
+test("agent_messages: insert, peek, deliver, ack, FIFO ordering and TTL expiry", (t) => {
+  const { db } = fixture(t);
+  const t0 = "2026-11-30T10:00:00.000Z";
+  const t1 = "2026-11-30T10:01:00.000Z";
+  const t2 = "2026-11-30T10:05:00.000Z";
+  const expSoon = "2026-11-30T10:02:00.000Z";
+  const expLater = "2026-12-01T10:00:00.000Z";
+
+  db.insertMessage({ id: "m1", fromAgent: "claude", toRecipient: "devin", msgType: "handoff", subject: "first", body: "body1", project: "remme", runId: "r1", taskId: "t1", filesModified: ["a.ts"], createdAt: t0, expiresAt: expLater });
+  db.insertMessage({ id: "m2", fromAgent: "codex", toRecipient: "@all", msgType: "status", subject: "soon-exp", body: "body2", project: "remme", filesModified: [], createdAt: t1, expiresAt: expSoon });
+
+  // Peek does not consume messages.
+  const view = { recipients: ["devin", "@all"], consumer: "devin" };
+  const peeked = db.checkMessages({ ...view, peek: true, nowIso: t1 });
+  assert.deepEqual(peeked.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(db.countUnreadMessages("devin", ["@all"], t1), 2);
+
+  // At t2, m2 is expired and purged lazily; m1 is delivered.
+  const delivered = db.checkMessages({ ...view, nowIso: t2 });
+  assert.deepEqual(delivered.map((m) => m.id), ["m1"]);
+  assert.equal(delivered[0].status, "delivered");
+  assert.equal(db.countUnreadMessages("devin", ["@all"], t2), 0);
+  assert.equal(db.getMessage("m2", t2), undefined);
+
+  // Default check skips delivered-for-me; includeDelivered sees it; ack transitions to acked.
+  assert.equal(db.checkMessages({ ...view, nowIso: t2 }).length, 0);
+  assert.equal(db.checkMessages({ ...view, includeDelivered: true, peek: true, nowIso: t2 }).length, 1);
+  assert.equal(db.ackMessages(["m1"], t2, "devin"), 1);
+  assert.equal(db.getMessage("m1", t2)!.status, "acked");
+  assert.equal(db.checkMessages({ ...view, includeDelivered: true, peek: true, nowIso: t2 }).length, 0);
+});
+
+test("agent_messages: broadcast mail is consumed per-recipient, not globally", (t) => {
+  const { db } = fixture(t);
+  const t0 = "2026-11-30T10:00:00.000Z";
+  const exp = "2026-12-01T10:00:00.000Z";
+  db.insertMessage({ id: "b1", fromAgent: "claude", toRecipient: "@all", msgType: "status", subject: "bc1", body: "b", filesModified: [], createdAt: t0, expiresAt: exp });
+  db.insertMessage({ id: "b2", fromAgent: "claude", toRecipient: "project:remme", msgType: "handoff", subject: "bc2", body: "b", filesModified: [], createdAt: t0, expiresAt: exp });
+  db.insertMessage({ id: "d1", fromAgent: "codex", toRecipient: "devin", msgType: "question", subject: "direct", body: "b", filesModified: [], createdAt: t0, expiresAt: exp });
+
+  const devin = { recipients: ["devin", "@all", "project:remme"], consumer: "devin" };
+  const codex = { recipients: ["codex", "@all", "project:remme"], consumer: "codex" };
+
+  // Devin consumes its view: direct + both broadcasts.
+  const first = db.checkMessages({ ...devin, nowIso: t0 });
+  assert.deepEqual(first.map((m) => m.id), ["b1", "b2", "d1"]);
+  assert.equal(db.checkMessages({ ...devin, nowIso: t0 }).length, 0);
+
+  // Codex must still see the broadcasts — the broadcast-consumption bug made
+  // the first reader flip the shared row and hide them from everyone else.
+  const second = db.checkMessages({ ...codex, nowIso: t0 });
+  assert.deepEqual(second.map((m) => m.id), ["b1", "b2"]);
+  assert.equal(db.checkMessages({ ...codex, nowIso: t0 }).length, 0);
+
+  // Index keeps partially-consumed broadcasts with deliveredTo, drops direct mail.
+  const index = db.listActiveInboxSummaries(t0);
+  assert.deepEqual(index.map((e) => e.id), ["b1", "b2"]);
+  assert.deepEqual(index.find((e) => e.id === "b1")!.deliveredTo!.sort(), ["codex", "devin"]);
+  assert.equal(index.find((e) => e.id === "d1"), undefined);
+
+  // Row status is only an aggregate: broadcasts stay 'delivered' (member set is
+  // open), direct mail acks only when its own recipient acks.
+  assert.equal(db.getMessage("b1", t0)!.status, "delivered");
+  db.ackMessages(["b1", "d1"], t0, "devin");
+  assert.equal(db.getMessage("b1", t0)!.status, "delivered");
+  assert.equal(db.getMessage("d1", t0)!.status, "acked");
+
+  // Unread counts are per-consumer.
+  assert.equal(db.countUnreadMessages("devin", ["@all", "project:remme"], t0), 0);
+  assert.equal(db.countUnreadMessages("antigravity", ["@all", "project:remme"], t0), 2);
+});
+
+test("agent_messages: run:/project: addressing reachable via filters and context", (t) => {
+  const { db } = fixture(t);
+  const t0 = "2026-11-30T10:00:00.000Z";
+  const exp = "2026-12-01T10:00:00.000Z";
+  // Addressed to a run channel but carries no runId metadata field.
+  db.insertMessage({ id: "r1", fromAgent: "claude", toRecipient: "run:r-7", msgType: "status", subject: "runmail", body: "b", filesModified: [], createdAt: t0, expiresAt: exp });
+  // Addressed to devin but tagged with run metadata.
+  db.insertMessage({ id: "r2", fromAgent: "claude", toRecipient: "devin", msgType: "status", subject: "tagged", body: "b", runId: "r-7", filesModified: [], createdAt: t0, expiresAt: exp });
+
+  const view = { recipients: ["devin", "@all", "run:r-7"], consumer: "devin" };
+  // runId filter is OR'd: run-addressed OR run-tagged both surface.
+  const hits = db.checkMessages({ ...view, runId: "r-7", peek: true, nowIso: t0 });
+  assert.deepEqual(hits.map((m) => m.id), ["r1", "r2"]);
+  // The same channel shows up in a default view that includes run:r-7.
+  const bare = db.checkMessages({ ...view, peek: true, nowIso: t0 });
+  assert.deepEqual(bare.map((m) => m.id), ["r1", "r2"]);
+  // A foreign run neither leaks via recipients nor via filters.
+  assert.equal(db.checkMessages({ recipients: ["devin", "@all"], consumer: "devin", peek: true, nowIso: t0 }).length, 1);
+  assert.equal(db.checkMessages({ ...view, runId: "r-9", peek: true, nowIso: t0 }).length, 0);
 });

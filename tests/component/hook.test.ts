@@ -306,3 +306,83 @@ test("hook latency: cold start stays well under a second", () => {
     assert.ok(ms < 2000, `hook took ${ms}ms`);
   } finally { done(); }
 });
+
+test("hook prompt mailbox: surfaces unread short-term messages once per session, combines with warnings, never blocks pretool", () => {
+  const { home, project, hook, writeMemory, done } = sandbox();
+  try {
+    mkdirSync(join(home, ".remme"), { recursive: true });
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(join(home, ".remme", "inbox-index.json"), JSON.stringify({
+      version: 1,
+      builtAt: new Date().toISOString(),
+      entries: [
+        { id: "m-devin", fromAgent: "claude-code", toRecipient: "devin", msgType: "handoff", subject: "Schema v4 ready", project: "project", taskId: "t-4", createdAt: "2026-11-30T10:00:00.000Z", expiresAt: future },
+        { id: "m-other-proj", fromAgent: "claude-code", toRecipient: "devin", msgType: "handoff", subject: "Other repo", project: "elsewhere", createdAt: "2026-11-30T10:00:01.000Z", expiresAt: future },
+        { id: "m-expired", fromAgent: "claude-code", toRecipient: "devin", msgType: "status", subject: "Stale", createdAt: "2026-11-30T09:00:00.000Z", expiresAt: past },
+        { id: "m-all", fromAgent: "codex", toRecipient: "@all", msgType: "status", subject: "CI green", createdAt: "2026-11-30T10:01:00.000Z", expiresAt: future },
+        { id: "m-claude", fromAgent: "devin", toRecipient: "claude-code", msgType: "question", subject: "For claude only", project: "project", createdAt: "2026-11-30T10:02:00.000Z", expiresAt: future },
+        { id: "m-codex", fromAgent: "devin", toRecipient: "codex", msgType: "question", subject: "For codex only", project: "project", createdAt: "2026-11-30T10:02:00.000Z", expiresAt: future },
+        { id: "m-seen", fromAgent: "codex", toRecipient: "@all", msgType: "status", subject: "Already consumed", deliveredTo: ["devin"], createdAt: "2026-11-30T10:03:00.000Z", expiresAt: future },
+      ],
+    }));
+
+    // Works even when no pitfall warnings exist at all, and never creates memory.db.
+    const first = hook(["prompt", "devin"], payload({ session_id: "mb-1", prompt: "hello", cwd: project }), { DEVIN_PROJECT_DIR: project });
+    assert.equal(first.code, 0, first.err);
+    const out = JSON.parse(first.out);
+    assert.equal(out.hookSpecificOutput.hookEventName, "UserPromptSubmit");
+    assert.match(out.hookSpecificOutput.additionalContext, /Schema v4 ready/);
+    assert.match(out.hookSpecificOutput.additionalContext, /CI green/);
+    assert.doesNotMatch(out.hookSpecificOutput.additionalContext, /Other repo/);
+    assert.doesNotMatch(out.hookSpecificOutput.additionalContext, /Stale/);
+    // deliveredTo hides broadcast mail this agent already consumed.
+    assert.doesNotMatch(out.hookSpecificOutput.additionalContext, /Already consumed/);
+    assert.equal(existsSync(join(home, ".remme", "memory.db")), false);
+
+    // Claude sees its own channel + @all — not devin's direct mail or devin's
+    // consumed broadcasts. Codex mirrors the same contract.
+    const cl = hook(["prompt", "claude"], payload({ session_id: "cl-mb", prompt: "hello", cwd: project }), { CLAUDE_PROJECT_DIR: project });
+    const clCtx = JSON.parse(cl.out).hookSpecificOutput.additionalContext;
+    assert.match(clCtx, /For claude only/);
+    assert.match(clCtx, /CI green/);
+    assert.match(clCtx, /Already consumed/);
+    assert.doesNotMatch(clCtx, /Schema v4 ready/);
+    assert.doesNotMatch(clCtx, /For codex only/);
+    const cx = hook(["prompt", "codex"], payload({ session_id: "cx-mb", prompt: "hello", cwd: project }));
+    const cxCtx = JSON.parse(cx.out).hookSpecificOutput.additionalContext;
+    assert.match(cxCtx, /For codex only/);
+    assert.match(cxCtx, /CI green/);
+    assert.doesNotMatch(cxCtx, /Schema v4 ready/);
+    assert.doesNotMatch(cxCtx, /For claude only/);
+
+    // Same session deduplicates; new session notifies again.
+    assert.equal(hook(["prompt", "devin"], payload({ session_id: "mb-1", prompt: "hello again", cwd: project }), { DEVIN_PROJECT_DIR: project }).out, "");
+    assert.match(hook(["prompt", "devin"], payload({ session_id: "mb-2", prompt: "hello", cwd: project }), { DEVIN_PROJECT_DIR: project }).out, /Schema v4 ready/);
+
+    // Antigravity PreInvocation receives mailbox via injectSteps.
+    const ag = hook(["prompt", "antigravity"], { conversationId: "ag-mb-1", workspacePaths: [project], lastUserInput: "status?" });
+    assert.match(JSON.parse(ag.out).injectSteps[0].systemMessage.systemMessage, /CI green/);
+
+    // PreToolUse is NEVER blocked by unread mailbox messages.
+    const pre = hook(["pretool", "devin"], payload({ session_id: "mb-3", tool_name: "exec", tool_input: { command: "ls" }, cwd: project }), { DEVIN_PROJECT_DIR: project });
+    assert.equal(pre.out, "");
+
+    // Cursor prompt stays silent (platform limitation).
+    const cur = hook(["prompt", "cursor"], { hook_event_name: "beforeSubmitPrompt", conversation_id: "c-mb", prompt: "hi", cwd: project });
+    assert.equal(cur.out, "");
+
+    // Combines pitfall warning + unread mailbox in one additionalContext payload.
+    writeMemory("p.md", pitfall);
+    rmSync(join(home, ".remme", "warnings-index.json"), { force: true });
+    const combined = hook(["prompt", "devin"], payload({ session_id: "mb-4", prompt: "heredoc check", cwd: project }), { DEVIN_PROJECT_DIR: project });
+    const ctxText = JSON.parse(combined.out).hookSpecificOutput.additionalContext;
+    assert.match(ctxText, /memory_read\("2026-11\/p\.md"\)/);
+    assert.match(ctxText, /Schema v4 ready/);
+
+    // Bundle purity: dist/hook.js must stay free of SQLite and transformers.
+    const hookBundle = readFileSync("dist/hook.js", "utf8");
+    assert.doesNotMatch(hookBundle, /better-sqlite3/);
+    assert.doesNotMatch(hookBundle, /@huggingface\/transformers/);
+  } finally { done(); }
+});

@@ -28,7 +28,9 @@ remme 在你本机维护**一份所有 Agent 共享的记忆**，格式由你掌
 |----|--------|--------|
 | **Markdown** | 每条记忆一个 `.md` 文件，YAML frontmatter 存元数据 | 事实来源。人类可读、可进 git、不依赖任何工具存活 |
 | **SQLite** | FTS5 关键词索引 + 可选本地向量（sqlite-vec / Transformers.js） | 可重建的检索索引。删掉后用 `reindex` 从 Markdown 重建 |
-| **MCP** | 一个 stdio 服务，暴露 11 个工具 | 同一份记忆接入 22 个 Agent 客户端 |
+| **MCP** | 一个 stdio 服务，暴露 14 个工具 | 同一份记忆接入 22 个 Agent 客户端 |
+
+在持久记忆之外还有一条**短时信箱**通道：SQLite 里的 `agent_messages` 表加一份 `inbox-index.json` 镜像，让并发运行的多个 Agent 互相交接工作、提问和回执。消息按 TTL 过期，永不写入 `memory/*.md`——只有值得沉淀的结果才会变成记忆。
 
 记忆文件长这样：
 
@@ -64,7 +66,9 @@ db.transaction(...).immediate() 包起来：一次失败的 CREATE 曾让
       "status": "verified",
       "knowledgeType": "pitfall",
       "project": "my-app",
-      "agent": "claude"
+      "agent": "claude",
+      "runId": "run-2026-11-a4f2",
+      "outcome": "succeeded"
     }
   ],
   "mode": "hybrid",
@@ -72,7 +76,7 @@ db.transaction(...).immediate() 包起来：一次失败的 CREATE 曾让
 }
 ```
 
-分数融合关键词与向量匹配，按重要度加权，并可按项目、Agent、标签、状态、知识类型、实体或日期范围过滤。
+分数融合关键词与向量匹配，按重要度加权，并可按项目、Agent、标签、状态、知识类型、实体、日期范围过滤；多 Agent 协作中写入的记忆还可以按编排字段（`runId`、`taskId`、`outcome`、`filesModified`、`evidenceRef`）过滤。
 
 ## 安装
 
@@ -197,15 +201,22 @@ node dist/cli.js uninstall --target claude --dir <project>
 
 - 确认过的知识：`memory_promote`（状态 `confirmed` 或 `verified`）。
 - 相关记忆：`memory_link`，关系可选 `derived_from`、`supports`、`corrects`、`supersedes`、`verifies`、`related_to`。
+- 处于多 Agent 协作的 run / task 中时：为持久记忆带上可选的 `runId`、`taskId`、`outcome`（`succeeded` | `failed`）、`filesModified`、`evidenceRef`，让决策和验证证据保持可关联。
+
+**跨 Agent 短时信箱（`agent_send` / `agent_check` / `agent_reply`）**
+
+- 并发 Agent 之间的短时协作（handoff、question、status、worker_done），收件地址可以是 Agent 名、`project:<名称>`、`run:<id>` 或 `@all`。
+- 信箱消息按 TTL 过期，存于 SQLite + `inbox-index.json`，永不写入 `memory/*.md`；只有真正值得留的结果或决策才调 `memory_write` 沉淀。
+- `agent_check` 可用 `peek=true` 只看不动、默认按收件人投递，或用 `ack=true` / `ackIds` 签收。
 
 检索结果会进入 Agent 的上下文，但不会自动保存；写入永远是一次显式的工具调用。
 
 ### 坑警示（可选）
 
-`install --hooks` 为 **Claude Code、Devin、Cursor、Codex 和 OpenCode** 安装坑警示 hook。当工具调用或工具失败命中 `confirmed`/`verified` 记忆的触发字段时，Agent 会收到一条警示和 `memory_read` 指引。`PreToolUse` 每条记忆每会话只拦截一次并给出理由，重试即放行；提示词和失败 hook 注入简短上下文（Cursor 无法注入提示词上下文，OpenCode 只在工具调用时警示）。Codex 的非托管 hook 需经 `/hooks` 信任后才生效。hook 出错时静默放行，不碰数据库，每次调用约 50ms。其他目标仍然只有显式 `memory_search`。
+`install --hooks` 为 **Claude Code、Devin、Cursor、Codex、OpenCode 和 Antigravity** 安装坑警示 hook。提示词 hook 还会为每封未读的跨 Agent 信箱消息注入一行提示（每会话一次）。当工具调用或工具失败命中 `confirmed`/`verified` 记忆的触发字段时，Agent 会收到一条警示和 `memory_read` 指引。`PreToolUse` 每条记忆每会话只拦截一次并给出理由，重试即放行；提示词和失败 hook 注入简短上下文（Cursor 无法注入提示词上下文，OpenCode 只在工具调用时警示）。Codex 的非托管 hook 需经 `/hooks` 信任后才生效。hook 出错时静默放行，不碰数据库，每次调用约 50ms。其他目标仍然只有显式 `memory_search`。
 
 ```bash
-node dist/cli.js install --target claude,devin,cursor,codex,opencode --hooks
+node dist/cli.js install --target claude,devin,cursor,codex,opencode,antigravity --hooks
 node dist/cli.js uninstall --target claude               # 同时移除我们的 hook
 ```
 
@@ -224,6 +235,9 @@ node dist/cli.js uninstall --target claude               # 同时移除我们的
 | `memory_import` | 导入 OpenClaw 或 Markdown 目录，支持 dry-run |
 | `memory_import_status` | 查看历史导入批次 |
 | `memory_import_rollback` | 移除一个导入批次（需要 `confirm=true`） |
+| `agent_send` | 发送短时信箱消息（handoff、question、status、worker_done）到 Agent、`project:<名称>`、`run:<id>` 或 `@all`——按 TTL 过期，永不写入 `memory/*.md` |
+| `agent_check` | 读取或消费信箱消息：`peek` 只看不动，默认按收件人投递，`ack`/`ackIds` 签收 |
+| `agent_reply` | 回复某条消息——自动回填发件人、继承 project/runId/taskId、顺带签收原消息 |
 
 ## 命令行
 
@@ -242,11 +256,14 @@ node dist/cli.js uninstall --target claude               # 同时移除我们的
 
 ```text
 ~/.remme/
-├── memory.db       # SQLite 索引（可重建）
-├── memory.db.bak   # 单一备份点
-├── memory/         # Markdown 事实来源
-├── plugin/         # 安装器生成的 Agent Plugins 包
-└── config.json     # 可选配置覆盖
+├── memory.db            # SQLite 索引（可重建）+ agent_messages 信箱表
+├── memory.db.bak        # 单一备份点
+├── memory/              # Markdown 事实来源
+├── plugin/              # 安装器生成的 Agent Plugins 包
+├── warnings-index.json  # hook 读取的坑警示缓存（变更时重建）
+├── inbox-index.json     # hook 读取的未读邮件镜像（变更时重建）
+├── hook-state.json      # hook 的每会话去重状态
+└── config.json          # 可选配置覆盖
 ```
 
 可用 `REMME_CONFIG` 指定其他配置文件，`dbPath` 和 `memoryDir` 也可以指向其他位置。测试使用临时目录，不会修改你的数据。
@@ -263,12 +280,14 @@ npm run verify     # 以上全部
 ## 设计边界
 
 - 向量检索是本地精确扫描，尚未引入 HNSW/ANN 索引。
-- 默认由 Agent 显式调用 `memory_search` 召回；`--hooks` 可选安装有边界的坑警示（Claude Code、Devin、Cursor、Codex、OpenCode，仅 confirmed/verified 且带显式触发条件的记忆，每会话一次，失败静默放行）。
+- 默认由 Agent 显式调用 `memory_search` 召回；`--hooks` 可选安装有边界的坑警示（Claude Code、Devin、Cursor、Codex、OpenCode、Antigravity，仅 confirmed/verified 且带显式触发条件的记忆，每会话一次，失败静默放行）。
+- hook 进程不打开 SQLite、不加载 embedding 模型——只读 JSON 镜像，冷启动约 50ms。
+- 跨 Agent 交流只走 TTL 信箱，不写入 `memory/*.md`；hook 注入上限为每条提示词 3 条警示 + 3 条邮件提示（最坏约 1KB）。
 - 不做无人值守的 LLM 记忆整理，不索引完整会话历史。
 - 只支持本地 embedding，暂不支持远程 embedding 服务和 HTTP/SSE 传输。
 - 插件包在本地构建（`dist/` 不入库），因此请从克隆的仓库安装。
 
-设计文档：[`docs/SPEC.md`](docs/SPEC.md)、[`docs/PLATFORM-ADAPTATION.md`](docs/PLATFORM-ADAPTATION.md)、[`docs/OPENCLAW-IMPORT-DESIGN.md`](docs/OPENCLAW-IMPORT-DESIGN.md)。
+设计文档：[`docs/SPEC.md`](docs/SPEC.md)、[`docs/MULTI-AGENT-PROTOCOL-SPEC.md`](docs/MULTI-AGENT-PROTOCOL-SPEC.md)、[`docs/PLATFORM-ADAPTATION.md`](docs/PLATFORM-ADAPTATION.md)、[`docs/OPENCLAW-IMPORT-DESIGN.md`](docs/OPENCLAW-IMPORT-DESIGN.md)。
 
 ## 许可证
 

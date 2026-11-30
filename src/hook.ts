@@ -10,6 +10,7 @@ import {
   formatBlockReason, formatWarnings, loadHookState, matchWarnings, saveHookState,
   sessionOf, warningsForHook, type WarningEntry,
 } from "./triggers.ts";
+import { formatInboxNotice, matchInboxEntries, readInboxIndex } from "./mailbox.ts";
 
 const MAX_INPUT = 64_000;
 const SELF_TIMEOUT_MS = 8_000;
@@ -143,12 +144,14 @@ async function main(): Promise<void> {
   const cwd = str(input.cwd) ?? str(roots[0])
     ?? process.env.DEVIN_PROJECT_DIR ?? process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
   const entries = warningsForHook(config);
-  if (!entries.length) { noop(platform, event); return; }
+  const inbox = event === "prompt" && platform !== "cursor" ? readInboxIndex(config) : [];
+  if (!entries.length && !inbox.length) { noop(platform, event); return; }
 
   const state = loadHookState(config);
   const session = sessionOf(state, sessionId);
   const ctxSeen = new Set(session.ctx);
   const blkSeen = new Set(session.blk);
+  const mailSeen = new Set(session.mail ?? []);
   let dirty = false;
 
   const { paths, commands } = toolIO(input);
@@ -158,11 +161,25 @@ async function main(): Promise<void> {
     // context, so prompt warnings are not wired for it.
     if (platform === "cursor") return;
     const text = str(input.prompt) ?? str(input.lastUserInput) ?? "";
-    const hits = fresh(matchWarnings(entries, { text, cwd }), ctxSeen);
-    if (!hits.length) { noop(platform, event); return; }
-    for (const h of hits) { session.ctx.push(h.path); dirty = true; }
+    const hits = entries.length ? fresh(matchWarnings(entries, { text, cwd }), ctxSeen) : [];
+    const runId = str(process.env.REMME_RUN_ID) ?? str(process.env.ORCA_RUN_ID);
+    const taskId = str(process.env.REMME_TASK_ID) ?? str(process.env.ORCA_TASK_ID);
+    const mailHits = inbox.length
+      ? matchInboxEntries(inbox, { platform, agent: config.agent, cwd, runId, taskId }).filter((m) => !mailSeen.has(m.id))
+      : [];
+    if (!hits.length && !mailHits.length) { noop(platform, event); return; }
+    const parts: string[] = [];
+    if (hits.length) {
+      for (const h of hits) { session.ctx.push(h.path); dirty = true; }
+      parts.push(formatWarnings(hits));
+    }
+    if (mailHits.length) {
+      session.mail ??= [];
+      for (const m of mailHits) { session.mail.push(m.id); dirty = true; }
+      parts.push(formatInboxNotice(mailHits));
+    }
     session.updatedAt = new Date().toISOString();
-    additionalContext(platform, eventName(platform, event), formatWarnings(hits));
+    additionalContext(platform, eventName(platform, event), parts.join("\n\n"));
   } else if (event === "pretool") {
     // Commands match triggerCommands and detached keywords only — loose
     // keyword substring flooded warnings with path-embedded false hits.

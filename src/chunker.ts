@@ -1,3 +1,5 @@
+export type Outcome = "succeeded" | "failed";
+
 export interface MemoryMetadata {
   importance: number;
   tags: string[];
@@ -19,6 +21,11 @@ export interface MemoryMetadata {
   triggerPaths?: string[];
   triggerCommands?: string[];
   triggerKeywords?: string[];
+  runId?: string;
+  taskId?: string;
+  outcome?: Outcome;
+  filesModified?: string[];
+  evidenceRef?: string;
 }
 
 export interface Chunk { text: string; startLine: number; endLine: number; metadata: MemoryMetadata; }
@@ -46,6 +53,9 @@ export function parseMarkdown(source: string, fallbackAgent = "unknown"): { meta
   const triggerPaths = list("triggerPaths");
   const triggerCommands = list("triggerCommands");
   const triggerKeywords = list("triggerKeywords");
+  const filesModified = list("filesModified");
+  const rawOutcome = get("outcome");
+  const outcome: Outcome | undefined = rawOutcome === "succeeded" || rawOutcome === "failed" ? rawOutcome : undefined;
   return {
     metadata: {
       importance: Number.isFinite(importance) ? Math.min(10, Math.max(1, importance)) : 5,
@@ -56,6 +66,11 @@ export function parseMarkdown(source: string, fallbackAgent = "unknown"): { meta
       ...(triggerPaths.length ? { triggerPaths } : {}),
       ...(triggerCommands.length ? { triggerCommands } : {}),
       ...(triggerKeywords.length ? { triggerKeywords } : {}),
+      ...(get("runId") ? { runId: get("runId") } : {}),
+      ...(get("taskId") ? { taskId: get("taskId") } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(filesModified.length ? { filesModified } : {}),
+      ...(get("evidenceRef") ? { evidenceRef: get("evidenceRef") } : {}),
     },
     body: match?.[2] ?? source,
   };
@@ -65,11 +80,11 @@ export function renderMarkdown(content: string, metadata: Partial<MemoryMetadata
   const created = metadata.created ?? new Date().toISOString();
   const encode = (value: string | string[]) => JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   const lines = ["---", `importance: ${metadata.importance ?? 5}`, `tags: ${encode(metadata.tags ?? [])}`, `knowledgeType: ${encode(metadata.knowledgeType ?? "observation")}`, `status: ${encode(metadata.status ?? "candidate")}`, `project: ${encode(metadata.project ?? "")}`, `created: ${encode(created)}`, `agent: ${encode(metadata.agent ?? agent)}`, `entities: ${encode(metadata.entities ?? [])}`];
-  for (const key of ["triggerPaths", "triggerCommands", "triggerKeywords"] as const) {
+  for (const key of ["triggerPaths", "triggerCommands", "triggerKeywords", "filesModified"] as const) {
     const value = metadata[key];
     if (value?.length) lines.push(`${key}: ${encode(value)}`);
   }
-  for (const key of ["origin", "importId", "source", "originalPath", "category", "embeddingModel", "originalRecordId"] as const) {
+  for (const key of ["origin", "importId", "source", "originalPath", "category", "embeddingModel", "originalRecordId", "runId", "taskId", "outcome", "evidenceRef"] as const) {
     const value = metadata[key];
     if (value !== undefined) lines.push(`${key}: ${encode(value)}`);
   }

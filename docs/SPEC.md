@@ -111,7 +111,7 @@ remme 是一个 stdio MCP server，用 SQLite + sqlite-vec + Transformers.js 实
 
 - **SQLite 驱动**：`better-sqlite3`（同步 API，prebuilt binary，原生支持 `loadExtension`）
 - **向量搜索**：`sqlite-vec`（npm 包，prebuilt Windows binary，暴力扫描 O(n)，对本地记忆量级足够）
-- **全文搜索**：SQLite FTS5，默认 trigram 分词器（CJK 友好），<3 字符的 CJK 词用 LIKE fallback
+- **全文搜索**：SQLite FTS5，默认 trigram 分词器（CJK 友好），<3 字符的 CJK 词用 instr fallback（OR 召回 + 命中词比例计分）
 - **存储模型**：Markdown 文件是 source of truth，SQLite 是可重建的索引
 - **数据库路径**：默认 `~/.remme/memory.db`
 - **Memory 目录**：默认 `~/.remme/memory/`
@@ -129,9 +129,11 @@ remme 是一个 stdio MCP server，用 SQLite + sqlite-vec + Transformers.js 实
 - `memory_relations`：知识关系（source_memory_id, relation_type, target_memory_id, agent, created_at），支持 `derived_from`、`supports`、`corrects`、`supersedes`、`verifies`、`related_to`
 - `memory_entities`：可检索实体（memory_id, entity_type, entity_name, normalized_name），用于关联项目、文件、错误、技术和目标
 - `memory_provenance`：知识来源和生命周期记录（memory_id, event_type, agent, timestamp, source_id），记录提出、确认、验证、修正和废弃事件
+- `agent_messages`（Schema v4）：短时多 Agent 交流信箱表（不落 `memory/*.md`，默认 24h TTL 自动过期清理，配套 `~/.remme/inbox-index.json` 供 hook 无 SQLite 轻量提醒）；行级 `status` 仅为聚合显示值
+- `agent_message_deliveries`（Schema v4）：按收件人的投递状态表（message_id, recipient, status, delivered_at, acked_at）——消费真源，广播消息（`@all`/`project:`/`run:`）按收件人各自投递一次，而非先查者赢
 
 设计要点：
-- 所有表用 STRICT 模式
+- 短时信箱表（`agent_messages`、`agent_message_deliveries`）用 STRICT 模式；`memory_*` 为 STRICT 引入前的历史表，未启用
 - embedding 存储为序列化文本（JSON array），sqlite-vec 虚拟表引用 chunk id
 - importance/tags/created/agent 作为 chunk 的列，不单独建表（简化版，区别于 openclaw 的分离设计）
 - 知识层元数据包括 `knowledge_type`、`status`、`project`、`entities`，关系和生命周期事件使用独立表，避免把决策链压缩成不可追踪的 tags
@@ -144,7 +146,7 @@ remme 是一个 stdio MCP server，用 SQLite + sqlite-vec + Transformers.js 实
 - **生成方式**：`@huggingface/transformers` 在 Node.js 进程内通过 ONNX Runtime 生成
 - **首次使用**：自动从 HuggingFace 下载并缓存到本地，之后离线可用
 - **可配置**：配置文件可指定模型，换模型时检测维度变化并标记索引需要重建
-- **降级**：embedding 模型加载失败时降级到纯 FTS 搜索，搜索结果标注 `mode: "fts-only"`
+- **降级**：embedding 模型加载失败时降级到纯 FTS 搜索，搜索结果标注 `mode: "text-only"`
 
 ### 检索算法
 
@@ -152,8 +154,8 @@ Hybrid search 管线（借鉴 openclaw 简化版）：
 
 1. **并行检索**：
    - 向量搜索：query embedding → sqlite-vec KNN（可选 tags/日期过滤缩小空间）
-   - 关键词搜索：query → FTS5 BM25（trigram 分词，<3 字符 CJK 用 LIKE fallback）
-2. **加权合并**：`contentScore = vectorWeight * vectorScore + textWeight * keywordScore`（默认 0.7/0.3）
+   - 关键词搜索：query → 空白分词后每个 token 经 `segmentCjkToken` 展开（CJK 连续段 ≥4 码点拆非重叠 bigram，如 `信箱广播消费`→`信箱/广播/消费`，解决无空格 CJK 整串查询的逐字连续子串失配）→ FTS5 BM25（trigram 分词，token OR 连接，score 按 `bm25/best` 归一化到 (0,1]；任一 token <3 码点走 instr fallback：OR 召回 + 命中词比例计分）
+2. **加权合并**：`similarity = vectorWeight * vectorScore + textWeight * keywordScore`（默认 0.7/0.3；纯文本模式即 query 无 embedding 时 `similarity = keywordScore`，避免把 [0,1] 文本分压到 [0,0.3] 导致低于 minScore）
 3. **Importance 乘数**：`score *= (0.75 + importance * 0.05)`（1分=0.8x，10分=1.25x，null=1.0x）
 4. **Jaccard 去重**：基于 Unicode/CJK 感知的 token Jaccard 相似度过滤重复结果（非真正 MMR；`mmrEnabled` 控制是否启用去重）
 5. **结果选择**：按 minScore 过滤，取 top maxResults
@@ -173,14 +175,19 @@ Hybrid search 管线（借鉴 openclaw 简化版）：
 
 | 工具 | 参数 | 用途 |
 |------|------|------|
-| `memory_search` | query (必填), limit?, threshold?, tags?, dateFrom?, dateTo?, project?, agent?, knowledgeType?, status?, entity? | 搜索记忆和知识，返回结构化结果与关系摘要 |
-| `memory_write` | content (必填), importance?, tags?, knowledgeType?, status?, project?, entities?, relations? | 创建新的原始记忆或知识条目 |
-| `memory_update` | path (必填), content (必填), importance?, tags?, knowledgeType?, status?, project?, entities?, relations? | 覆盖已有记忆文件并记录修正关系 |
+| `memory_search` | query (必填), limit?, threshold?, tags?, dateFrom?, dateTo?, project?, agent?, knowledgeType?, status?, entity?, runId?, taskId?, outcome?, filesModified?, evidenceRef? | 搜索记忆和知识，返回结构化结果与关系摘要 |
+| `memory_write` | content (必填), importance?, tags?, knowledgeType?, status?, project?, entities?, relations?, runId?, taskId?, outcome?, filesModified?, evidenceRef? | 创建新的原始记忆或知识条目（`runId`/`taskId` 支持 `REMME_*`/`ORCA_*` 环境变量兜底） |
+| `memory_update` | path (必填), content (必填), importance?, tags?, knowledgeType?, status?, project?, entities?, relations?, runId?, taskId?, outcome?, filesModified?, evidenceRef? | 覆盖已有记忆文件并记录修正关系 |
 | `memory_promote` | path (必填), status?, knowledgeType?, confirm? | 将候选记忆提升为可复用知识，并记录 provenance 事件 |
 | `memory_link` | source (必填), target (必填), relationType (必填) | 建立两条记忆/知识之间的支持、修正、替代或来源关系 |
 | `memory_read` | path (必填) | 读取指定记忆文件全文、来源和关系 |
-| `memory_list` | limit?, knowledgeType?, status?, project?, agent?, tags? | 列出记忆或知识文件（支持过滤和分页） |
+| `memory_list` | limit?, knowledgeType?, status?, project?, agent?, tags?, runId?, taskId?, outcome?, filesModified?, evidenceRef? | 列出记忆或知识文件（支持过滤和分页） |
 | `memory_restore` | confirm (必填, true) | 验证 SQLite 备份完整性，拒绝在线替换并指导离线恢复 |
+| `agent_send` | to (必填), type (必填), subject (必填), body (必填), from?, project?, runId?, taskId?, replyTo?, outcome?, filesModified?, evidenceRef?, ttlMinutes? | 发送短时跨 Agent 协作消息（仅落 SQLite `agent_messages` + `inbox-index.json`，不写 `memory/*.md`，默认 24h TTL 过期） |
+| `agent_check` | to?, id?, project?, runId?, taskId?, type?, peek?, ack?, ackIds?, includeDelivered?, limit? | 拉取/消费短时信箱消息（支持 `peek` 只读、`ack` 签收与 `ackIds` 批量确认） |
+| `agent_reply` | replyTo (必填), body (必填), type?, subject?, from?, outcome?, filesModified?, evidenceRef?, ttlMinutes? | 回复已有短时消息并自动签收原消息，继承 `project`/`runId`/`taskId` |
+
+> 多 Agent 编排元数据与短时信箱的函数级详细设计见 `docs/MULTI-AGENT-PROTOCOL-SPEC.md`。
 
 工具设计原则：知识沉淀通过 Agent 显式提供类型、状态和关系完成，不在每次写入时强制调用内部 LLM。`memory_promote` 和 `memory_link` 将沉淀与关联变成单独、可审计的操作。
 
@@ -228,6 +235,7 @@ entities: ["sqlite-vec", "hnswlib", "database.ts"]
 - 路径：`~/.remme/memory/YYYY-MM-DD-HHmmss.md`
 - 基础 frontmatter：importance/tags/created/agent
 - 知识 frontmatter：`knowledgeType`、`status`、`project`、`entities`
+- 编排 frontmatter（可选）：`runId`、`taskId`、`outcome`（`succeeded` | `failed`）、`filesModified`、`evidenceRef`；`runId`/`taskId` 缺省时由 `REMME_RUN_ID`/`ORCA_RUN_ID`、`REMME_TASK_ID`/`ORCA_TASK_ID` 环境变量兜底
 - `status` 取值：`candidate`、`confirmed`、`verified`、`superseded`、`obsolete`
 - `knowledgeType` 取值：`observation`、`decision`、`solution`、`pitfall`、`constraint`、`pattern`、`procedure`、`question`
 
@@ -323,7 +331,8 @@ src/
 ├── embedding.ts      # Transformers.js embedding 生成和缓存
 ├── search.ts         # hybrid search 管线（merge + importance + Jaccard 去重）
 ├── chunker.ts        # Markdown 分块 + frontmatter 解析和序列化
-├── tools.ts          # MCP 工具实现（search/write/update/promote/link/read/list/restore/import/rollback）
+├── tools.ts          # MCP 工具实现（search/write/update/promote/link/read/list/restore/import/rollback/agent_send/agent_check/agent_reply）
+├── mailbox.ts        # 短时信箱纯 Node 助手（收件人规范化、inbox-index.json 镜像、hook 轻提示格式化；零 SQLite/transformers 依赖）
 ├── config.ts         # 配置加载（JSON 文件 + 默认值）
 ├── mcp-runtime.ts    # MCP stdio 传输和工具调度
 ├── importer/         # 导入器（base, markdown, openclaw, manifest, classifier, registry, schema）

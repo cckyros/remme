@@ -28,7 +28,9 @@ Three layers, each replaceable:
 |-------|-----------|-----|
 | **Markdown** | One `.md` file per memory, YAML frontmatter for metadata | Source of truth. Human-readable, git-friendly, survives any tool |
 | **SQLite** | FTS5 keyword index + optional local embeddings (sqlite-vec / Transformers.js) | Rebuildable search index. Delete it and `reindex` rebuilds it from the Markdown |
-| **MCP** | One stdio server exposing 11 tools | The same memory plugs into 22 agent clients |
+| **MCP** | One stdio server exposing 14 tools | The same memory plugs into 22 agent clients |
+
+Alongside durable memory sits a **short-term mailbox**: `agent_messages` rows in SQLite plus an `inbox-index.json` mirror let concurrent agents hand off work and ask each other questions. Messages expire by TTL and are never written to `memory/*.md` — only outcomes worth keeping become memories.
 
 A memory file looks like this:
 
@@ -64,7 +66,9 @@ And `memory_search` returns ranked, filterable results:
       "status": "verified",
       "knowledgeType": "pitfall",
       "project": "my-app",
-      "agent": "claude"
+      "agent": "claude",
+      "runId": "run-2026-11-a4f2",
+      "outcome": "succeeded"
     }
   ],
   "mode": "hybrid",
@@ -72,7 +76,7 @@ And `memory_search` returns ranked, filterable results:
 }
 ```
 
-Scores blend keyword and vector matches, weighted by importance, filtered by project, agent, tags, status, knowledge type, entity, or date range.
+Scores blend keyword and vector matches, weighted by importance, filtered by project, agent, tags, status, knowledge type, entity, date range, or orchestration fields (`runId`, `taskId`, `outcome`, `filesModified`, `evidenceRef`) for memories written inside a multi-agent run.
 
 ## Install
 
@@ -197,15 +201,22 @@ These rules tell an agent when to recall and when to write. The installer copies
 
 - Confirmed knowledge: `memory_promote` (status `confirmed` or `verified`).
 - Related memories: `memory_link` with `derived_from`, `supports`, `corrects`, `supersedes`, `verifies` or `related_to`.
+- Inside a multi-agent run or task: include optional `runId`, `taskId`, `outcome` (`succeeded` | `failed`), `filesModified` and `evidenceRef` on durable memories so decisions and verification evidence stay linked.
+
+**Cross-agent short-term mailbox (`agent_send` / `agent_check` / `agent_reply`)**
+
+- Short-term collaboration (handoff, question, status, worker_done) across concurrent agents, addressed to an agent name, `project:<name>`, `run:<id>` or `@all`.
+- Mailbox messages expire by TTL in SQLite + `inbox-index.json` and are never written to `memory/*.md`; call `memory_write` only when an outcome or decision deserves durable retention.
+- `agent_check` peeks without consuming (`peek=true`), delivers per recipient by default, or acknowledges (`ack=true` / `ackIds`).
 
 Search results enter the agent's context but are never saved automatically: writing is always an explicit tool call.
 
 ### Pitfall warnings (opt-in)
 
-`install --hooks` adds pitfall-warning hooks for **Claude Code, Devin, Cursor, Codex, and OpenCode**. When a tool call or tool failure matches a `confirmed`/`verified` memory's trigger fields, the agent gets a short warning with a `memory_read` pointer. `PreToolUse` blocks the call once per session per memory and shows the reason — the retry is allowed. Prompt and failure hooks inject a context note instead (Cursor cannot inject prompt context, and OpenCode warns on tool calls only). Codex hooks stay inactive until trusted via `/hooks`. Hooks fail open, never touch the database, and cost ~50 ms per call. Every other target stays explicit-`memory_search` only.
+`install --hooks` adds pitfall-warning hooks for **Claude Code, Devin, Cursor, Codex, OpenCode, and Antigravity**. Prompt hooks also surface a one-line notice per unread cross-agent mailbox message (once per session). When a tool call or tool failure matches a `confirmed`/`verified` memory's trigger fields, the agent gets a short warning with a `memory_read` pointer. `PreToolUse` blocks the call once per session per memory and shows the reason — the retry is allowed. Prompt and failure hooks inject a context note instead (Cursor cannot inject prompt context, and OpenCode warns on tool calls only). Codex hooks stay inactive until trusted via `/hooks`. Hooks fail open, never touch the database, and cost ~50 ms per call. Every other target stays explicit-`memory_search` only.
 
 ```bash
-node dist/cli.js install --target claude,devin,cursor,codex,opencode --hooks
+node dist/cli.js install --target claude,devin,cursor,codex,opencode,antigravity --hooks
 node dist/cli.js uninstall --target claude               # removes our hooks too
 ```
 
@@ -224,6 +235,9 @@ node dist/cli.js uninstall --target claude               # removes our hooks too
 | `memory_import` | Import OpenClaw or Markdown directories, with dry-run |
 | `memory_import_status` | Inspect past import batches |
 | `memory_import_rollback` | Remove an import batch (`confirm=true`) |
+| `agent_send` | Send a short-term mailbox message (handoff, question, status, worker_done) to an agent, `project:<name>`, `run:<id>` or `@all` — TTL-expiring, never written to `memory/*.md` |
+| `agent_check` | Read or consume mailbox messages: `peek` to inspect, default per-recipient delivery, `ack`/`ackIds` to acknowledge |
+| `agent_reply` | Reply to a message — auto-addresses the sender, inherits project/runId/taskId, acks the original |
 
 ## CLI
 
@@ -242,11 +256,14 @@ node dist/cli.js uninstall --target claude               # removes our hooks too
 
 ```text
 ~/.remme/
-├── memory.db       # SQLite index (rebuildable)
-├── memory.db.bak   # single backup point
-├── memory/         # Markdown source of truth
-├── plugin/         # Agent Plugins package written by the installer
-└── config.json     # optional overrides
+├── memory.db            # SQLite index (rebuildable) + agent_messages mailbox
+├── memory.db.bak        # single backup point
+├── memory/              # Markdown source of truth
+├── plugin/              # Agent Plugins package written by the installer
+├── warnings-index.json  # pitfall-warning cache the hook reads (rebuilt on change)
+├── inbox-index.json     # unread-mail mirror the hook reads (rebuilt on change)
+├── hook-state.json      # per-session hook dedup
+└── config.json          # optional overrides
 ```
 
 Set `REMME_CONFIG` to use a different config file. `dbPath` and `memoryDir` can point elsewhere. Tests use temporary directories and never touch your data.
@@ -263,12 +280,14 @@ npm run verify     # all of the above
 ## Design boundaries
 
 - Vector search is an exact local scan; no HNSW/ANN index yet.
-- Recall is explicit `memory_search` by default; opt-in `--hooks` installs bounded pitfall warnings for Claude Code, Devin, Cursor, Codex and OpenCode (confirmed/verified memories with explicit triggers only, once per session, fail-open).
+- Recall is explicit `memory_search` by default; opt-in `--hooks` installs bounded pitfall warnings for Claude Code, Devin, Cursor, Codex, OpenCode and Antigravity (confirmed/verified memories with explicit triggers only, once per session, fail-open).
+- The hook binary never opens SQLite or loads the embedding model — it reads only the JSON mirrors, so a cold hook call costs ~50 ms.
+- Cross-agent chat lives in the TTL mailbox, never in `memory/*.md`; hook injection is capped at 3 warnings + 3 mail notices per prompt (~1 KB worst case).
 - No unattended LLM memory consolidation, no full conversation indexing.
 - Only local embeddings; no remote embedding provider or HTTP/SSE transport yet.
 - Plugin packages are built locally (`dist/` is not committed), so install from a clone.
 
-Design notes: [`docs/SPEC.md`](docs/SPEC.md), [`docs/PLATFORM-ADAPTATION.md`](docs/PLATFORM-ADAPTATION.md), [`docs/OPENCLAW-IMPORT-DESIGN.md`](docs/OPENCLAW-IMPORT-DESIGN.md).
+Design notes: [`docs/SPEC.md`](docs/SPEC.md), [`docs/MULTI-AGENT-PROTOCOL-SPEC.md`](docs/MULTI-AGENT-PROTOCOL-SPEC.md), [`docs/PLATFORM-ADAPTATION.md`](docs/PLATFORM-ADAPTATION.md), [`docs/OPENCLAW-IMPORT-DESIGN.md`](docs/OPENCLAW-IMPORT-DESIGN.md).
 
 ## License
 

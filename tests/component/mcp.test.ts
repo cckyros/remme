@@ -195,3 +195,117 @@ test("MCP import: markdown sourceType works via stdio", async () => {
     assert.ok(JSON.parse(search.result.content[0].text).results.length > 0);
   } finally { child.kill(); await closed; rmSync(root, { recursive: true, force: true }); }
 });
+
+// ============================================================
+// MCP Plan 1 & Plan 2: orchestration metadata + short-term mailbox
+// ============================================================
+
+test("MCP Plan 1: orchestration env fallback and outcome/filesModified filtering", async () => {
+  const root = mkdtempSync(join(tmpdir(), "remme-mcp-plan1-"));
+  writeFileSync(join(root, "config.json"), JSON.stringify({ dbPath: join(root, "memory.db"), memoryDir: join(root, "memory"), importsDir: join(root, "imports") }));
+  const child = spawn(process.execPath, ["dist/cli.js", "mcp"], {
+    env: { ...process.env, HOME: root, USERPROFILE: root, REMME_CONFIG: join(root, "config.json"), REMME_DISABLE_EMBEDDING: "1", ORCA_RUN_ID: "run-orca-1", ORCA_TASK_ID: "task-orca-7" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  try {
+    const w1 = JSON.parse((await call(child, 1, "memory_write", { content: "Migration passed cleanly", knowledgeType: "solution", outcome: "succeeded", filesModified: ["src/database.ts"], evidenceRef: "npm run verify" })).result.content[0].text);
+    const meta = parseMarkdown(JSON.parse((await call(child, 2, "memory_read", { path: w1.path })).result.content[0].text).content).metadata;
+    assert.equal(meta.runId, "run-orca-1");
+    assert.equal(meta.taskId, "task-orca-7");
+    assert.equal(meta.outcome, "succeeded");
+    assert.deepEqual(meta.filesModified, ["src/database.ts"]);
+    assert.equal(meta.evidenceRef, "npm run verify");
+
+    const found = JSON.parse((await call(child, 3, "memory_search", { query: "Migration", runId: "run-orca-1", taskId: "task-orca-7", outcome: "succeeded" })).result.content[0].text);
+    assert.equal(found.results.length, 1);
+    assert.equal(found.results[0].runId, "run-orca-1");
+    assert.equal(found.results[0].outcome, "succeeded");
+    assert.deepEqual(found.results[0].filesModified, ["src/database.ts"]);
+
+    const miss = JSON.parse((await call(child, 4, "memory_search", { query: "Migration", outcome: "failed" })).result.content[0].text);
+    assert.equal(miss.results.length, 0);
+  } finally { child.kill(); await closed; rmSync(root, { recursive: true, force: true }); }
+});
+
+test("MCP Plan 2: short-term agent_send/agent_check/agent_reply lifecycle never writes to memory/*.md", async () => {
+  await withStore(async (request, child) => {
+    // worker_done without outcome is rejected.
+    const bad = await call(child, 901, "agent_send", { to: "devin", type: "worker_done", subject: "done", body: "finished" });
+    assert.equal(bad.result.isError, true);
+    assert.match(bad.result.content[0].text, /outcome/);
+
+    // Send a question from claude-code to devin.
+    const sent = await request("agent_send", {
+      from: "claude-code", to: "devin", type: "question",
+      subject: "Need API decision", body: "REST or RPC?",
+      project: "remme", runId: "run-99", taskId: "t-5", ttlMinutes: 60,
+    });
+    assert.equal(sent.status, "unread");
+    assert.equal(sent.storage, "short-term");
+
+    // Invariant: short-term mailbox messages NEVER pollute memory/*.md.
+    assert.deepEqual((await request("memory_list", {})).files, []);
+
+    // Peek leaves unread.
+    const peeked = await request("agent_check", { to: "devin", peek: true });
+    assert.equal(peeked.count, 1);
+    assert.equal(peeked.mode, "peek");
+    assert.equal(peeked.messages[0].status, "unread");
+
+    // Deliver consumes from unread.
+    const delivered = await request("agent_check", { to: "devin" });
+    assert.equal(delivered.count, 1);
+    assert.equal(delivered.mode, "delivered");
+    assert.equal(delivered.messages[0].status, "delivered");
+    assert.equal((await request("agent_check", { to: "devin" })).count, 0);
+
+    // Reply auto-addresses claude (normalized from claude-code), inherits runId/taskId, and acks original.
+    const reply = await request("agent_reply", {
+      replyTo: sent.id, from: "devin", body: "Use RPC.",
+      type: "worker_done", outcome: "succeeded", filesModified: ["src/rpc.ts"],
+    });
+    assert.equal(reply.to, "claude");
+    assert.equal(reply.originalAcked, true);
+    assert.equal(reply.storage, "short-term");
+
+    // Claude receives the reply and acks in one step.
+    const gotReply = await request("agent_check", { to: "claude-code", ack: true });
+    assert.equal(gotReply.count, 1);
+    assert.equal(gotReply.mode, "acked");
+    assert.equal(gotReply.messages[0].replyTo, sent.id);
+    assert.equal(gotReply.messages[0].runId, "run-99");
+    assert.equal(gotReply.messages[0].taskId, "t-5");
+    assert.equal(gotReply.messages[0].outcome, "succeeded");
+    assert.deepEqual(gotReply.messages[0].filesModified, ["src/rpc.ts"]);
+
+    // Broadcast @all mail is consumed per-recipient: devin's delivery must not
+    // hide it from codex.
+    const bc = await request("agent_send", { from: "claude", to: "@all", type: "status", subject: "CI done", body: "all green" });
+    const devinAgain = await request("agent_check", { to: "devin" });
+    assert.deepEqual(devinAgain.messages.map((m: { id: string }) => m.id), [bc.id]);
+    const codexView = await request("agent_check", { to: "codex" });
+    assert.deepEqual(codexView.messages.map((m: { id: string }) => m.id), [bc.id]);
+    assert.equal((await request("agent_check", { to: "codex" })).count, 0);
+
+    // Bare check (this server's agent is "unknown") sees only shared channels —
+    // @all and project:<cwd basename> (the test cwd is the "remme" repo) — and
+    // still consumes as its own "unknown" identity.
+    const proj = await request("agent_send", { from: "codex", to: "project:remme", type: "handoff", subject: "proj", body: "p" });
+    const bare = await request("agent_check", {});
+    assert.deepEqual(bare.messages.map((m: { id: string }) => m.id), [bc.id, proj.id]);
+
+    // runId filter ORs run-addressed and run-tagged mail within the view:
+    // to:run:<id> is reachable through the filter even without a runId field,
+    // and run-tagged direct mail matches through its metadata.
+    const runMsg = await request("agent_send", { from: "codex", to: "run:run-100", type: "status", subject: "run mail", body: "r" });
+    const tagged = await request("agent_send", { from: "codex", to: "devin", type: "status", subject: "run tagged", body: "x", runId: "run-98" });
+    const inRun = await request("agent_check", { runId: "run-100", peek: true });
+    assert.deepEqual(inRun.messages.map((m: { id: string }) => m.id), [runMsg.id]);
+    const taggedHit = await request("agent_check", { to: "devin", runId: "run-98", peek: true });
+    assert.deepEqual(taggedHit.messages.map((m: { id: string }) => m.id), [tagged.id]);
+
+    // Still zero files in memory/.
+    assert.deepEqual((await request("memory_list", {})).files, []);
+  });
+});
