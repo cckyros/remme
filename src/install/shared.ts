@@ -22,9 +22,18 @@ export const cliPath = fileURLToPath(import.meta.url);
 export const pkgRoot = resolve(cliPath, "..", "..");
 /** Standalone lifecycle-hook bundle built next to cli.js (dist/hook.js). */
 export const hookPath = join(dirname(cliPath), "hook.js");
-export const claudeEntry = (): Json => ({ command: process.execPath, args: [cliPath, "mcp"] });
-export const stdioEntry = (): Json => ({ type: "stdio", ...claudeEntry() });
-export const localEntry = (): Json => ({ type: "local", command: [process.execPath, cliPath, "mcp"], enabled: true });
+export const claudeEntry = (agent?: string): Json => ({
+  command: process.execPath,
+  args: [cliPath, "mcp"],
+  ...(agent ? { env: { REMME_AGENT: agent } } : {}),
+});
+export const stdioEntry = (agent?: string): Json => ({ type: "stdio", ...claudeEntry(agent) });
+export const localEntry = (agent?: string): Json => ({
+  type: "local",
+  command: [process.execPath, cliPath, "mcp"],
+  enabled: true,
+  ...(agent ? { environment: { REMME_AGENT: agent } } : {}),
+});
 
 export const ok = (detail: string): Result => ({ status: "ok", detail });
 export const manual = (detail: string): Result => ({ status: "manual", detail });

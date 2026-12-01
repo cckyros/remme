@@ -1,6 +1,6 @@
 ---
 name: remme
-description: "Recall and save cross-agent memories with remme: search past decisions and pitfalls before non-trivial work, and record verified solutions afterwards. Local-first shared memory for AI agents: Markdown you can read, SQLite search, one MCP endpoint for 22 agent clients."
+description: "Recall and save cross-agent memories with remme: search past decisions and pitfalls before non-trivial work, and record verified solutions afterwards. Local-first shared memory for AI agents: Markdown you can read, SQLite search, one MCP endpoint for 23 agent clients."
 ---
 <!-- remme:skill -->
 # remme memory skill
@@ -43,6 +43,7 @@ remme is a local memory shared by all your agents. Markdown files are the source
 ### Cross-agent short-term mailbox (agent_send / agent_check / agent_reply)
 
 - Use agent_send / agent_check / agent_reply for short-term collaboration (handoff, question, status, worker_done) across concurrent agents.
+- When starting a collaborative multi-agent session or picking up a handoff (especially in clients without prompt hooks such as Cursor or OpenCode), call agent_check to inspect pending messages.
 - Mailbox messages are short-term (TTL-expiring in SQLite + inbox-index.json) and never written to memory/*.md; only call memory_write when an outcome or decision deserves durable retention.
 - Use peek=true on agent_check to inspect without consuming; ack=true or ackIds to mark messages handled.
 

@@ -60,6 +60,7 @@ test("install: claude keeps user keys, is idempotent, uninstall restores user ke
     assert.deepEqual(first.mcpServers.other, { command: "other-server" });
     assert.equal(isAbsolute(first.mcpServers.remme.args[0]), true);
     assert.equal(first.mcpServers.remme.args[1], "mcp");
+    assert.equal(first.mcpServers.remme.env.REMME_AGENT, "claude");
 
     const again = cli(["install", "--target", "claude"]);
     assert.match(again.out, /already configured \(idempotent\)/);
@@ -98,6 +99,7 @@ test("install: codex writes a managed TOML block and AGENTS.md block, both idemp
     const toml = readFileSync(join(project, ".codex", "config.toml"), "utf8");
     assert.equal(toml.split("# remme:start").length - 1, 1);
     assert.match(toml, /\[mcp_servers\."remme"\]/);
+    assert.match(toml, /REMME_AGENT = "codex"/);
     const agents = readFileSync(join(project, "AGENTS.md"), "utf8");
     assert.equal(agents.split("<!-- remme:start -->").length - 1, 1);
     assert.match(agents, /memory_search/);
@@ -142,6 +144,14 @@ test("install: cursor copies the materialized plugin with an absolute MCP entry"
     assert.equal(isAbsolute(json(join(dest, "mcp.json")).mcpServers.remme.args[0]), true);
     assert.equal(cli(["uninstall", "--target", "cursor"]).code, 0);
     assert.equal(existsSync(dest), false);
+
+    // Marker-less user-authored plugin directory is never overwritten on install.
+    mkdirSync(dest, { recursive: true });
+    writeFileSync(join(dest, "custom.txt"), "keep-me");
+    const conflict = cli(["install", "--target", "cursor"]);
+    assert.match(conflict.out, /\[manual\] Cursor/);
+    assert.equal(readFileSync(join(dest, "custom.txt"), "utf8"), "keep-me");
+    assert.equal(existsSync(join(dest, ".remme-managed")), false);
   } finally { done(); }
 });
 
@@ -330,7 +340,7 @@ test("opencode plugin: execute.before forwards to hook.js, throws once per sessi
   }
 });
 
-test("install --hooks: antigravity writes named-hook hooks.json + global mcp_config.json and preserves foreign hooks", () => {
+test("install --hooks: antigravity writes named-hook hooks.json + mcp_config.json and preserves foreign hooks", () => {
   const { home, project, cli, done } = sandbox();
   try {
     const hooksFile = join(home, ".gemini", "config", "hooks.json");
@@ -344,15 +354,21 @@ test("install --hooks: antigravity writes named-hook hooks.json + global mcp_con
     const mcp = json(join(home, ".gemini", "config", "mcp_config.json"));
     assert.equal(isAbsolute(mcp.mcpServers.remme.args[0]), true);
     assert.equal(mcp.mcpServers.remme.args[1], "mcp");
+    assert.equal(mcp.mcpServers.remme.env.REMME_AGENT, "antigravity");
+    // Legacy global skill installs to ~/.gemini/config/skills/remme, not ~/.agents/skills/remme.
+    assert.equal(existsSync(join(home, ".gemini", "config", "skills", "remme", "SKILL.md")), true);
+    assert.equal(existsSync(join(home, ".agents", "skills", "remme", "SKILL.md")), false);
 
     const hooks = json(hooksFile);
     assert.ok(hooks["stop-check"]);
     assert.equal(hooks.hooks, undefined);
     assert.equal(hooks.remme.PreToolUse.length, 1);
     assert.match(hooks.remme.PreToolUse[0].matcher, /edit_file/);
+    assert.match(hooks.remme.PreToolUse[0].matcher, /mcp_\.\*/);
     assert.match(hooks.remme.PreToolUse[0].hooks[0].command, /remme-hook pretool antigravity/);
     if (process.platform === "win32") {
       assert.equal(hooks.remme.PreToolUse[0].hooks[0].command.includes("\\\\"), false);
+      assert.ok(hooks.remme.PreToolUse[0].hooks[0].command.startsWith('call "'));
     }
     assert.equal(hooks.remme.PreInvocation.length, 1);
     assert.equal(hooks.remme.PreInvocation[0].hooks, undefined);
@@ -367,17 +383,96 @@ test("install --hooks: antigravity writes named-hook hooks.json + global mcp_con
     const after = json(hooksFile);
     assert.equal(after.remme, undefined);
     assert.ok(after["stop-check"]);
+    assert.equal(existsSync(join(home, ".gemini", "config", "skills", "remme", "SKILL.md")), false);
 
-    // Project scope installs .agents/hooks.json without failing.
+    // Project scope installs .agents/mcp_config.json, .agents/skills/remme and .agents/hooks.json.
     const projRun = cli(["install", "--target", "antigravity", "--hooks"]);
     assert.equal(projRun.code, 0, projRun.out);
     assert.ok(existsSync(join(project, ".agents", "hooks.json")));
+    assert.ok(existsSync(join(project, ".agents", "skills", "remme", "SKILL.md")));
+    const projMcp = json(join(project, ".agents", "mcp_config.json"));
+    assert.equal(projMcp.mcpServers.remme.env.REMME_AGENT, "antigravity");
+    assert.equal(cli(["uninstall", "--target", "antigravity"]).code, 0);
+    assert.equal(json(join(project, ".agents", "mcp_config.json")).mcpServers, undefined);
 
     // User-authored top-level "remme" hook without remme-hook marker is never overwritten.
     writeFileSync(hooksFile, JSON.stringify({ remme: { Stop: [{ type: "command", command: "my-custom" }] } }));
     const manualRun = cli(["install", "--target", "antigravity", "--hooks", "--scope", "global"]);
     assert.match(manualRun.out, /\[manual\] Antigravity/);
     assert.deepEqual(json(hooksFile).remme, { Stop: [{ type: "command", command: "my-custom" }] });
+  } finally { done(); }
+});
+
+test("install --hooks: antigravity with agy CLI installs plugin to ~/.gemini/config/plugins and migrates legacy entries", () => {
+  const { home, cli, done } = sandbox();
+  try {
+    // New-generation Antigravity: the agy binary exists under ~/.gemini/bin.
+    mkdirSync(join(home, ".gemini", "bin"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "bin", process.platform === "win32" ? "agy.exe" : "agy"), "");
+    // Pre-existing legacy state to migrate: our mcp entry + our named hook +
+    // our legacy global skill, plus foreign entries that must survive.
+    const configDir = join(home, ".gemini", "config");
+    mkdirSync(join(configDir, "skills", "remme"), { recursive: true });
+    writeFileSync(join(configDir, "skills", "remme", "SKILL.md"), "<!-- remme:skill -->\nlegacy skill\n");
+    writeFileSync(join(configDir, "mcp_config.json"), JSON.stringify({
+      mcpServers: { remme: { command: "node", args: ["old/cli.js", "mcp"] }, other: { command: "x" } },
+    }));
+    writeFileSync(join(configDir, "hooks.json"), JSON.stringify({
+      "stop-check": { Stop: [{ type: "command", command: "node stop.mjs" }] },
+      remme: { PreInvocation: [{ type: "command", command: "node dist/hook.js remme-hook prompt antigravity" }] },
+    }));
+
+    const r = cli(["install", "--target", "antigravity", "--hooks", "--scope", "global"]);
+    assert.equal(r.code, 0, r.out);
+
+    const dest = join(configDir, "plugins", "remme");
+    assert.ok(existsSync(join(dest, "plugin.json")));
+    assert.ok(existsSync(join(dest, "skills", "remme", "SKILL.md")));
+    assert.ok(existsSync(join(dest, "rules", "AGENTS.md")));
+    assert.ok(existsSync(join(dest, ".remme-managed")));
+    // Plugin carries its own skill; global install must not pollute ~/.agents/skills.
+    assert.equal(existsSync(join(home, ".agents", "skills", "remme", "SKILL.md")), false);
+    // Native loader file: absolute command path, no "type" field, REMME_AGENT set.
+    const cfg = json(join(dest, "mcp_config.json"));
+    assert.equal(isAbsolute(cfg.mcpServers.remme.command), true);
+    assert.equal(cfg.mcpServers.remme.type, undefined);
+    assert.equal(cfg.mcpServers.remme.env.REMME_AGENT, "antigravity");
+    assert.deepEqual(cfg.mcpServers.remme.args.slice(-1), ["mcp"]);
+    // Agent Plugins spec file: bare executable + explicit type + REMME_AGENT.
+    const spec = json(join(dest, "mcp.json"));
+    assert.equal(spec.mcpServers.remme.type, "stdio");
+    assert.equal(spec.mcpServers.remme.command, "node");
+    assert.equal(spec.mcpServers.remme.env.REMME_AGENT, "antigravity");
+    assert.equal(isAbsolute(spec.mcpServers.remme.args[0]), true);
+    // Named-hook plugin hooks.json in Antigravity's format.
+    const hooks = json(join(dest, "hooks.json"));
+    assert.match(hooks.remme.PreToolUse[0].hooks[0].command, /remme-hook pretool antigravity/);
+    assert.match(hooks.remme.PreInvocation[0].command, /remme-hook prompt antigravity/);
+
+    // Migration: our legacy entries + legacy global skill are dropped, foreign entries survive.
+    const mcp = json(join(configDir, "mcp_config.json"));
+    assert.equal(mcp.mcpServers.remme, undefined);
+    assert.ok(mcp.mcpServers.other);
+    const globalHooks = json(join(configDir, "hooks.json"));
+    assert.equal(globalHooks.remme, undefined);
+    assert.ok(globalHooks["stop-check"]);
+    assert.equal(existsSync(join(configDir, "skills", "remme", "SKILL.md")), false);
+
+    // Re-installing without --hooks removes stale hooks.json from the live plugin dir.
+    const noHooks = cli(["install", "--target", "antigravity", "--scope", "global"]);
+    assert.equal(noHooks.code, 0, noHooks.out);
+    assert.equal(existsSync(join(dest, "hooks.json")), false);
+
+    // Uninstall removes the plugin dir; a marker-less user dir is never overwritten.
+    assert.equal(cli(["uninstall", "--target", "antigravity", "--scope", "global"]).code, 0);
+    assert.equal(existsSync(dest), false);
+
+    mkdirSync(dest, { recursive: true });
+    writeFileSync(join(dest, "custom.txt"), "user-plugin");
+    const conflict = cli(["install", "--target", "antigravity", "--scope", "global"]);
+    assert.match(conflict.out, /\[manual\] Antigravity/);
+    assert.equal(readFileSync(join(dest, "custom.txt"), "utf8"), "user-plugin");
+    assert.equal(existsSync(join(dest, ".remme-managed")), false);
   } finally { done(); }
 });
 

@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node ≥22.18](https://img.shields.io/badge/node-%3E%3D22.18-339933)](package.json)
-[![Agent 目标: 22](https://img.shields.io/badge/agent%20targets-22-informational)](#平台支持)
+[![Agent 目标: 23](https://img.shields.io/badge/agent%20targets-23-informational)](#平台支持)
 
 [English](README.md) | **简体中文**
 
@@ -28,7 +28,7 @@ remme 在你本机维护**一份所有 Agent 共享的记忆**，格式由你掌
 |----|--------|--------|
 | **Markdown** | 每条记忆一个 `.md` 文件，YAML frontmatter 存元数据 | 事实来源。人类可读、可进 git、不依赖任何工具存活 |
 | **SQLite** | FTS5 关键词索引 + 可选本地向量（sqlite-vec / Transformers.js） | 可重建的检索索引。删掉后用 `reindex` 从 Markdown 重建 |
-| **MCP** | 一个 stdio 服务，暴露 14 个工具 | 同一份记忆接入 22 个 Agent 客户端 |
+| **MCP** | 一个 stdio 服务，暴露 14 个工具 | 同一份记忆接入 23 个 Agent 客户端 |
 
 在持久记忆之外还有一条**短时信箱**通道：SQLite 里的 `agent_messages` 表加一份 `inbox-index.json` 镜像，让并发运行的多个 Agent 互相交接工作、提问和回执。消息按 TTL 过期，永不写入 `memory/*.md`——只有值得沉淀的结果才会变成记忆。
 
@@ -89,12 +89,14 @@ git clone https://github.com/cckyros/remme.git
 cd remme
 npm install
 npm run build
-node dist/cli.js targets          # 查看全部 22 个目标
+node dist/cli.js targets          # 查看全部 23 个目标
 node dist/cli.js install --target claude,codex --dir /path/to/your/project --dry-run
 node dist/cli.js install --target claude,codex --dir /path/to/your/project
 ```
 
 安装器写入的是绝对路径的 `node` + `dist/cli.js` 入口，因此克隆目录需要保持不动。重复执行安装是幂等的；`uninstall --target <id>` 只删除 remme 写入的内容。
+
+Antigravity 同时支持项目级与全局安装：`--scope project` 写入 `.agents/mcp_config.json`、`.agents/skills/remme/SKILL.md` 及可选 `.agents/hooks.json`。`--scope global` 按版本分两种形态：存在 `agy` CLI（PATH 或 `~/.gemini/bin/agy`）或 `~/.gemini/config/plugins` 时，remme 以**原生插件**装入 `~/.gemini/config/plugins/remme`——一个包同时携带 skill、`rules/AGENTS.md`、MCP 服务（`mcp.json` spec 与 `mcp_config.json` 原生两种格式）和可选 `hooks.json`，并把 `~/.gemini/config` 下的旧 `mcp_config.json`/`hooks.json`/全局 skill 迁移清除（保留 `.bak`）。之后可用 `agy plugin list|disable|enable|uninstall` 管理。无插件加载器的旧版 Antigravity 仍直接写 `~/.gemini/config/mcp_config.json`、`~/.gemini/config/skills/remme/SKILL.md` 与可选 `hooks.json`。
 
 ### 方式二：AI 安装
 
@@ -104,9 +106,14 @@ node dist/cli.js install --target claude,codex --dir /path/to/your/project
 请在本机安装 remme，仓库地址 https://github.com/cckyros/remme。
 1. 克隆仓库，在仓库内执行 `npm install` 和 `npm run build`。
 2. 执行 `node dist/cli.js targets` 并把列表展示给我。
-3. 询问我要接入哪些 Agent，以及项目目录是什么。
-4. 执行 `node dist/cli.js install --target <ids> --dir <project> --dry-run`，把计划修改的内容给我看；只有我确认后才去掉 --dry-run 真正执行。
-5. 用 `node dist/cli.js status` 验证，然后告诉我改动了哪些文件以及如何卸载。
+3. 先识别我当前是哪个 Agent。询问我要接入哪些 Agent、用项目级
+   （--dir <project>）还是全局（--scope global）作用域，以及是否安装坑警示
+   hook（--hooks；支持 claude、devin、cursor、codex、opencode、antigravity）。
+4. 执行 `node dist/cli.js install --target <ids> [--scope global | --dir <project>] [--hooks] --dry-run`，
+   把计划修改的内容给我看；只有我确认后才去掉 --dry-run 真正执行。
+   安装器会自动写入各 Agent 的身份标识（REMME_AGENT）。
+5. 用 `node dist/cli.js status` 验证，提醒我重启当前 Agent 使 MCP 服务加载，
+   然后告诉我改动了哪些文件以及如何卸载。
 不要把密钥、token 或私有配置写进记忆。
 ```
 
@@ -149,6 +156,7 @@ node dist/cli.js install --target claude,codex --dir /path/to/your/project
 | `kilo` | Kilo Code | native | 项目 / 全局 | 自动：`kilo.json` 中写入 `mcp.remme` + 共享 skill |
 | `workbuddy` | WorkBuddy | native | 项目 / 全局 | 自动：`.mcp.json` 条目 + skill |
 | `devin` | Devin | native | 项目 / 全局 | 自动：`mcp_config.json` 中写入 `mcpServers.remme` + 共享 skill |
+| `antigravity` | Antigravity | native | 项目 / 全局 | 自动：项目级写 `.agents/mcp_config.json` + skill；全局写 `~/.gemini/config/plugins/remme` 原生插件（旧版写 `~/.gemini/config`） |
 | `trae` | Trae | skill | 项目 | 复制 skill；MCP 需在 IDE 中手动添加 |
 | `pi` | pi | skill | 项目 | 共享 skill；仅当存在 MCP 适配扩展时写入 MCP 配置 |
 | `omp` | Oh My Pi | skill | 项目 | 共享 skill；MCP 需手动配置 |

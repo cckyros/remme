@@ -308,7 +308,7 @@ test("hook latency: cold start stays well under a second", () => {
 });
 
 test("hook prompt mailbox: surfaces unread short-term messages once per session, combines with warnings, never blocks pretool", () => {
-  const { home, project, hook, writeMemory, done } = sandbox();
+  const { root, home, project, hook, writeMemory, done } = sandbox();
   try {
     mkdirSync(join(home, ".remme"), { recursive: true });
     const future = new Date(Date.now() + 3600_000).toISOString();
@@ -363,6 +363,26 @@ test("hook prompt mailbox: surfaces unread short-term messages once per session,
     // Antigravity PreInvocation receives mailbox via injectSteps.
     const ag = hook(["prompt", "antigravity"], { conversationId: "ag-mb-1", workspacePaths: [project], lastUserInput: "status?" });
     assert.match(JSON.parse(ag.out).injectSteps[0].systemMessage.systemMessage, /CI green/);
+
+    // Antigravity plugin cwd guard: when cwd & workspacePaths are omitted and
+    // process.cwd() is .../plugins/remme, project:remme mail must not leak.
+    const pluginDir = join(root, "plugins", "remme");
+    mkdirSync(pluginDir, { recursive: true });
+    const inboxFile = join(home, ".remme", "inbox-index.json");
+    const curInbox = JSON.parse(readFileSync(inboxFile, "utf8"));
+    curInbox.entries.push({
+      id: "msg-proj-remme", fromAgent: "claude", toRecipient: "project:remme", msgType: "status",
+      subject: "Remme project only", createdAt: "2026-11-30T10:05:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    writeFileSync(inboxFile, JSON.stringify(curInbox));
+    const agPluginCwd = spawnSync(process.execPath, [join(process.cwd(), "dist", "hook.js"), "remme-hook", "prompt", "antigravity"], {
+      cwd: pluginDir,
+      env: { ...process.env, HOME: home, USERPROFILE: home, REMME_CONFIG: join(root, "no-config.json") },
+      input: JSON.stringify({ conversationId: "ag-plugin-cwd", lastUserInput: "hi" }),
+      encoding: "utf8",
+    });
+    assert.equal(agPluginCwd.status, 0);
+    assert.doesNotMatch(agPluginCwd.stdout, /Remme project only/);
 
     // PreToolUse is NEVER blocked by unread mailbox messages.
     const pre = hook(["pretool", "devin"], payload({ session_id: "mb-3", tool_name: "exec", tool_input: { command: "ls" }, cwd: project }), { DEVIN_PROJECT_DIR: project });

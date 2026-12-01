@@ -19,6 +19,8 @@ export interface PluginManifest {
     cursorMarker: string;
     agentsStart: string;
     agentsEnd: string;
+    pluginMarkerFile: string;
+    pluginMarker: string;
   };
 }
 
@@ -26,7 +28,7 @@ export const manifest: PluginManifest = {
   name: "remme",
   version: "0.1.0",
   brand: "remme",
-  description: "Local-first shared memory for AI agents: Markdown you can read, SQLite search, one MCP endpoint for 22 agent clients.",
+  description: "Local-first shared memory for AI agents: Markdown you can read, SQLite search, one MCP endpoint for 23 agent clients.",
   githubSlug: "cckyros/remme",
   markers: {
     skill: "remme:skill",
@@ -37,5 +39,7 @@ export const manifest: PluginManifest = {
     cursorMarker: "remme:managed",
     agentsStart: "<!-- remme:start -->",
     agentsEnd: "<!-- remme:end -->",
+    pluginMarkerFile: ".remme-managed",
+    pluginMarker: "remme:managed",
   },
 };

@@ -4,15 +4,16 @@
 // Agent Plugins package (~/.remme/plugin) and registers it with the client.
 // A target never throws: missing CLIs or unparseable configs come back as
 // "manual" with the exact steps, so one client never blocks the others.
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import memoryRules from "../assets/agents-fragment.md";
 import { manifest } from "../plugin/manifest.ts";
 import {
   claudeEntry, cliPath, combine, dropJson, error, hasCli, installSkill, localEntry, manual, materialize,
-  ok, pluginReady, read, removeBlock, runCli, setJson, skipped, stdioEntry, uninstallSkill, upsertBlock, write,
+  ok, pkgRoot, pluginReady, read, removeBlock, runCli, setJson, skipped, stdioEntry, uninstallSkill, upsertBlock, write,
 } from "./shared.ts";
 import {
+  ANTIGRAVITY_HOOK_KEY, antigravityHookBlock,
   installAntigravityHooks, installClaudeHooks, installCodexHooks, installCursorHooks, installDevinHooks, installOpenCodePlugin,
   uninstallAntigravityHooks, uninstallClaudeHooks, uninstallCodexHooks, uninstallCursorHooks, uninstallDevinHooks, uninstallOpenCodePlugin,
 } from "./hooks.ts";
@@ -69,7 +70,7 @@ const claude: Target = {
   install(c) {
     const settings = at(c, ".claude", "settings.json");
     return combine([
-      setJson(settings, ["mcpServers", name], claudeEntry(), c.dryRun),
+      setJson(settings, ["mcpServers", name], claudeEntry("claude"), c.dryRun),
       installSkill(skillAt(c, ".claude"), c.dryRun),
       c.hooks ? installClaudeHooks(settings, c.dryRun) : ok(HOOKS_NOTE),
     ]);
@@ -86,14 +87,14 @@ const claude: Target = {
 
 const qwen = mcpJson({
   id: "qwen", label: "Qwen Code", scope: "both",
-  file: (c) => at(c, ".qwen", "settings.json"), key: "mcpServers", entry: claudeEntry,
+  file: (c) => at(c, ".qwen", "settings.json"), key: "mcpServers", entry: () => claudeEntry("qwen"),
   skill: (c) => skillAt(c, ".qwen"),
 });
 
 const workbuddy = mcpJson({
   id: "workbuddy", label: "WorkBuddy", scope: "both",
   file: (c) => (c.scope === "global" ? join(c.home, ".codebuddy", ".mcp.json") : proj(c, ".mcp.json")),
-  key: "mcpServers", entry: stdioEntry, skill: (c) => skillAt(c, ".codebuddy"),
+  key: "mcpServers", entry: () => stdioEntry("workbuddy"), skill: (c) => skillAt(c, ".codebuddy"),
 });
 
 const devin: Target = {
@@ -102,7 +103,7 @@ const devin: Target = {
     const mcpFile = c.scope === "global" ? join(appDir(c.home, "devin"), "mcp_config.json") : proj(c, ".devin", "mcp_config.json");
     const hookFile = c.scope === "global" ? join(appDir(c.home, "devin"), "config.json") : proj(c, ".devin", "hooks.v1.json");
     return combine([
-      setJson(mcpFile, ["mcpServers", name], claudeEntry(), c.dryRun),
+      setJson(mcpFile, ["mcpServers", name], claudeEntry("devin"), c.dryRun),
       installSkill(sharedSkill(c), c.dryRun),
       c.hooks ? installDevinHooks(hookFile, c.scope === "global", c.dryRun) : ok(HOOKS_NOTE),
     ]);
@@ -126,7 +127,7 @@ const opencode: Target = {
     // and ~/.config/opencode/plugins (global) — documented XDG path on every OS.
     const pluginRoot = c.scope === "global" ? join(c.home, ".config", "opencode") : proj(c, ".opencode");
     return combine([
-      setJson(config, ["mcp", name], localEntry(), c.dryRun),
+      setJson(config, ["mcp", name], localEntry("opencode"), c.dryRun),
       installSkill(sharedSkill(c), c.dryRun),
       c.hooks ? installOpenCodePlugin(pluginRoot, c.dryRun) : ok(HOOKS_NOTE),
     ]);
@@ -145,7 +146,7 @@ const opencode: Target = {
 const kilo = mcpJson({
   id: "kilo", label: "Kilo Code", scope: "both",
   file: (c) => (c.scope === "global" ? join(c.home, ".config", "kilo", "kilo.json") : proj(c, ".kilo", "kilo.json")),
-  key: "mcp", entry: localEntry, skill: sharedSkill, keepSkill: true,
+  key: "mcp", entry: () => localEntry("kilo"), skill: sharedSkill, keepSkill: true,
 });
 
 const codex: Target = {
@@ -155,7 +156,7 @@ const codex: Target = {
     const hookFile = join(at(c, ".codex"), "hooks.json");
     const raw = read(toml) ?? "";
     const conflict = raw.includes(`[mcp_servers."${name}"]`) && !raw.includes(TOML_START);
-    const block = `[mcp_servers."${name}"]\n${tomlCommand()}\ntool_timeout_sec = 180`;
+    const block = `[mcp_servers."${name}"]\n${tomlCommand()}\nenv = { REMME_AGENT = "codex" }\ntool_timeout_sec = 180`;
     const agents = c.scope === "global" ? join(c.home, ".codex", "AGENTS.md") : proj(c, "AGENTS.md");
     return combine([
       conflict
@@ -198,7 +199,7 @@ const reasonix: Target = {
   id: "reasonix", kind: "native", label: "Reasonix", scope: "both",
   install(c) {
     const skill = installSkill(sharedSkill(c), c.dryRun);
-    if (c.scope === "project") return combine([skill, setJson(proj(c, ".mcp.json"), ["mcpServers", name], stdioEntry(), c.dryRun)]);
+    if (c.scope === "project") return combine([skill, setJson(proj(c, ".mcp.json"), ["mcpServers", name], stdioEntry("reasonix"), c.dryRun)]);
     const toml = join(reasonixHome(c.home), "config.toml");
     const block = `[[plugins]]\nname = ${JSON.stringify(name)}\ntype = "stdio"\n${tomlCommand()}`;
     return combine([skill, upsertBlock(toml, TOML_START, TOML_END, block, c.dryRun)]);
@@ -209,32 +210,124 @@ const reasonix: Target = {
   },
 };
 
+// ---------------------------------------------------------------- Antigravity
+
+const agyHooksFile = (c: Ctx) => (c.scope === "global"
+  ? join(c.home, ".gemini", "config", "hooks.json")
+  : proj(c, ".agents", "hooks.json"));
+const agyMcpFile = (c: Ctx) => (c.scope === "global"
+  ? join(c.home, ".gemini", "config", "mcp_config.json")
+  : proj(c, ".agents", "mcp_config.json"));
+const agySkillDir = (c: Ctx) => (c.scope === "global"
+  ? join(c.home, ".gemini", "config", "skills", markers.skillDir)
+  : proj(c, ".agents", "skills", markers.skillDir));
+const agyPluginDest = (c: Ctx) => join(c.home, ".gemini", "config", "plugins", name);
+
+/** agy 1.5+ ships a native plugin loader that reads ~/.gemini/config/plugins
+ *  plus the `agy` CLI (~/.gemini/bin/agy). Either proves the new generation;
+ *  older installs get the legacy direct-config path instead. */
+const agyNative = (c: Ctx) =>
+  existsSync(join(c.home, ".gemini", "bin", win ? "agy.exe" : "agy")) ||
+  hasCli("agy") || existsSync(join(c.home, ".gemini", "config", "plugins"));
+
+/** Antigravity plugin package (~/.remme/plugin-antigravity): shared plugin.json
+ *  + skills + rules/AGENTS.md (always-on plugin rule), mcp_config.json for the
+ *  native loader (absolute command, no "type" field — the transport follows
+ *  from "command"), mcp.json for the Agent Plugins spec mode (bare "node"
+ *  executable + explicit "stdio" type — the spec loader rejects absolute
+ *  commands), and the named-hook hooks.json when --hooks is on. */
+function materializeAntigravity(home: string, dryRun: boolean, hooks: boolean): string {
+  const dir = join(home, markers.configDir, "plugin-antigravity");
+  if (dryRun) return dir;
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(join(pkgRoot, "plugin.json"), join(dir, "plugin.json"));
+  cpSync(join(pkgRoot, "skills"), join(dir, "skills"), { recursive: true, force: true });
+  write(join(dir, "rules", "AGENTS.md"), `${memoryRules.trim()}\n`, false);
+  const native = JSON.stringify({ mcpServers: { [name]: claudeEntry("antigravity") } }, null, 2) + "\n";
+  const spec = JSON.stringify({ mcpServers: { [name]: { type: "stdio", command: "node", args: [cliPath, "mcp"], env: { REMME_AGENT: "antigravity" } } } }, null, 2) + "\n";
+  write(join(dir, "mcp_config.json"), native, false);
+  write(join(dir, "mcp.json"), spec, false);
+  write(join(dir, markers.pluginMarkerFile), `${markers.pluginMarker}\n`, false);
+  if (hooks) write(join(dir, "hooks.json"), JSON.stringify({ [ANTIGRAVITY_HOOK_KEY]: antigravityHookBlock() }, null, 2) + "\n", false);
+  else { const stale = join(dir, "hooks.json"); if (existsSync(stale)) rmSync(stale, { force: true }); }
+  return dir;
+}
+
 const antigravity: Target = {
   id: "antigravity", kind: "native", label: "Antigravity", scope: "both",
   install(c) {
-    const hookFile = c.scope === "global"
-      ? join(c.home, ".gemini", "config", "hooks.json")
-      : proj(c, ".agents", "hooks.json");
-    const mcpResult = c.scope === "global"
-      ? setJson(join(c.home, ".gemini", "config", "mcp_config.json"), ["mcpServers", name], claudeEntry(), c.dryRun)
-      : ok("Antigravity MCP is global-only — run with --scope global to configure ~/.gemini/config/mcp_config.json");
+    if (c.scope === "project") {
+      return combine([
+        setJson(agyMcpFile(c), ["mcpServers", name], claudeEntry("antigravity"), c.dryRun),
+        installSkill(agySkillDir(c), c.dryRun),
+        c.hooks ? installAntigravityHooks(agyHooksFile(c), c.dryRun) : ok(HOOKS_NOTE),
+      ]);
+    }
+    if (!existsSync(join(c.home, ".gemini"))) {
+      return manual(`Antigravity not detected (~/.gemini missing). Start the IDE or the agy CLI once, then re-run install.`);
+    }
+    if (!agyNative(c)) {
+      // Legacy Antigravity (no plugin loader): direct config writes.
+      return combine([
+        setJson(agyMcpFile(c), ["mcpServers", name], claudeEntry("antigravity"), c.dryRun),
+        installSkill(agySkillDir(c), c.dryRun),
+        c.hooks ? installAntigravityHooks(agyHooksFile(c), c.dryRun) : ok(HOOKS_NOTE),
+      ]);
+    }
+    // New Antigravity: the plugin loader scans ~/.gemini/config/plugins at
+    // startup, so a plain copy installs — `agy plugin install` is skipped
+    // because its staged rename fails with access-denied on some Windows
+    // setups (manual copy verified equivalent via `agy plugin list`).
+    const missing = pluginReady();
+    if (missing) return missing;
+    const dest = agyPluginDest(c);
+    if (existsSync(dest) && !existsSync(join(dest, markers.pluginMarkerFile))) {
+      return manual(`${dest} exists without ${markers.pluginMarkerFile} (user-authored) — left untouched; remove or rename it first`);
+    }
+    const src = materializeAntigravity(c.home, c.dryRun, c.hooks);
+    if (c.dryRun) {
+      return combine([ok(`[dry-run] would copy the plugin dir to ${dest}`),
+        c.hooks ? ok("[dry-run] plugin carries hooks.json") : ok(HOOKS_NOTE)]);
+    }
+    // The plugin supersedes the legacy config entries — drop them so the MCP
+    // server, skill and hooks register exactly once. Only our marked entries go.
+    const legacyMcp = dropJson(agyMcpFile(c), ["mcpServers", name], false);
+    const legacyHooks = uninstallAntigravityHooks(agyHooksFile(c), false);
+    const legacySkill = uninstallSkill(agySkillDir(c), false);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(src, dest, { recursive: true, force: true });
+    // cpSync merges without deleting removed files: drop stale hooks.json when
+    // re-installing without --hooks so hooks actually turn off.
+    if (!c.hooks) {
+      const staleHooks = join(dest, "hooks.json");
+      if (existsSync(staleHooks)) rmSync(staleHooks, { force: true });
+    }
     return combine([
-      mcpResult,
-      installSkill(sharedSkill(c), c.dryRun),
-      c.hooks ? installAntigravityHooks(hookFile, c.dryRun) : ok(HOOKS_NOTE),
+      ok(`copied plugin to ${dest} (${c.hooks ? "skill+rules+MCP+hooks" : "skill+rules+MCP"})`),
+      legacyMcp, legacyHooks, legacySkill,
     ]);
   },
   uninstall(c) {
-    const hookFile = c.scope === "global"
-      ? join(c.home, ".gemini", "config", "hooks.json")
-      : proj(c, ".agents", "hooks.json");
-    const mcpResult = c.scope === "global"
-      ? dropJson(join(c.home, ".gemini", "config", "mcp_config.json"), ["mcpServers", name], c.dryRun)
-      : ok("Antigravity MCP is global-only (run with --scope global to remove)");
+    if (c.scope === "project") {
+      return combine([
+        dropJson(agyMcpFile(c), ["mcpServers", name], c.dryRun),
+        ok(KEEP_SHARED),
+        uninstallAntigravityHooks(agyHooksFile(c), c.dryRun),
+      ]);
+    }
+    const dest = agyPluginDest(c);
+    let pluginResult: Result;
+    if (!existsSync(dest)) pluginResult = ok(`not present: ${dest}`);
+    else if (!existsSync(join(dest, markers.pluginMarkerFile))) pluginResult = skipped(`${dest} has no marker — user-authored, kept`);
+    else {
+      if (!c.dryRun) rmSync(dest, { recursive: true, force: true });
+      pluginResult = ok(`${c.dryRun ? "would remove" : "removed"} ${dest}`);
+    }
     return combine([
-      mcpResult,
-      ok(KEEP_SHARED),
-      uninstallAntigravityHooks(hookFile, c.dryRun),
+      pluginResult,
+      dropJson(agyMcpFile(c), ["mcpServers", name], c.dryRun),
+      uninstallSkill(agySkillDir(c), c.dryRun),
+      uninstallAntigravityHooks(agyHooksFile(c), c.dryRun),
     ]);
   },
 };
@@ -272,7 +365,7 @@ const pi: Target = {
     const mcpFile = join(c.home, ".pi", "agent", "mcp.json");
     const adapter = existsSync(mcpFile) || existsSync(join(c.home, ".pi", "agent", "npm"));
     if (!adapter) return combine([skill, manual("MCP not configured: install an MCP adapter extension for pi, restart pi, then re-run install --target pi")]);
-    return combine([skill, setJson(mcpFile, ["mcpServers", name], claudeEntry(), c.dryRun)]);
+    return combine([skill, setJson(mcpFile, ["mcpServers", name], claudeEntry("pi"), c.dryRun)]);
   },
   uninstall: (c) => combine([dropJson(join(c.home, ".pi", "agent", "mcp.json"), ["mcpServers", name], c.dryRun), ok(KEEP_SHARED)]),
 };
@@ -330,6 +423,9 @@ const cursor: Target = {
     if (missing) return missing;
     const dest = join(c.home, ".cursor", "plugins", "local", markers.cursorDir);
     if (!existsSync(join(c.home, ".cursor"))) return manual(`Cursor not detected (~/.cursor missing). Copy ${materialize(c.home, true)} to ${dest} by hand.`);
+    if (existsSync(dest) && !existsSync(join(dest, markers.cursorMarkerFile))) {
+      return manual(`${dest} exists without ${markers.cursorMarkerFile} (user-authored) — left untouched; remove or rename it first`);
+    }
     const hooksResult = c.hooks ? installCursorHooks(join(c.home, ".cursor", "hooks.json"), c.dryRun) : ok(HOOKS_NOTE);
     if (c.dryRun) return combine([ok(`[dry-run] would copy the plugin dir to ${dest}`), hooksResult]);
     const dir = materialize(c.home, false);

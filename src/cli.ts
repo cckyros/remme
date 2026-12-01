@@ -6,7 +6,8 @@ import { MemoryDatabase } from "./database.ts";
 import { embed } from "./embedding.ts";
 import { getImporter, availableImporters } from "./importer/registry.ts";
 import { resolveOrchestrationEnv } from "./tools.ts";
-import { canonicalAgent, projectNameOf } from "./mailbox.ts";
+import { canonicalAgent, projectNameOf, refreshInboxIndex } from "./mailbox.ts";
+import { refreshWarningIndex } from "./triggers.ts";
 import type { ImportOptions } from "./importer/base.ts";
 import { targets } from "./install/targets.ts";
 import type { Ctx } from "./install/shared.ts";
@@ -18,7 +19,23 @@ const flag = (name: string) => { const i = process.argv.indexOf(`--${name}`); re
 const target = flag("target") ?? "";
 const context: Ctx = { dir: flag("dir") ?? process.cwd(), home: homedir(), scope: flag("scope") === "global" ? "global" : "project", dryRun: process.argv.includes("--dry-run"), hooks: process.argv.includes("--hooks") };
 if (command === "mcp") await runMcp();
-else if (command === "reindex" || command === "status") { const config = loadConfig(); ensureConfigDirs(config); const db = new MemoryDatabase(config); db.sync(); const me = config.agent !== "unknown" ? canonicalAgent(config.agent) : "unknown"; const cwdProj = projectNameOf(process.cwd()); const envRun = resolveOrchestrationEnv().runId; const alsoTo = [...(cwdProj ? [`project:${cwdProj}`] : []), ...(envRun ? [`run:${envRun}`] : [])]; console.log(command === "status" ? JSON.stringify({ database: config.dbPath, memoryDir: config.memoryDir, chunks: db.rows().length, unreadMessages: db.countUnreadMessages(me, alsoTo, new Date().toISOString(), cwdProj || undefined) }) : "reindexed"); db.close(); }
+else if (command === "reindex" || command === "status") {
+  const config = loadConfig(); ensureConfigDirs(config);
+  const db = new MemoryDatabase(config, { skipBackup: command === "status" });
+  db.sync();
+  if (command === "reindex") {
+    refreshWarningIndex(config);
+    refreshInboxIndex(config, db.listActiveInboxSummaries());
+    console.log("reindexed");
+  } else {
+    const me = config.agent !== "unknown" ? canonicalAgent(config.agent) : "unknown";
+    const cwdProj = projectNameOf(process.cwd());
+    const envRun = resolveOrchestrationEnv().runId;
+    const alsoTo = [...(cwdProj ? [`project:${cwdProj}`] : []), ...(envRun ? [`run:${envRun}`] : [])];
+    console.log(JSON.stringify({ database: config.dbPath, memoryDir: config.memoryDir, chunks: db.rows().length, unreadMessages: db.countUnreadMessages(me, alsoTo, new Date().toISOString(), cwdProj || undefined) }));
+  }
+  db.close();
+}
 else if (command === "init") { const config = loadConfig(); ensureConfigDirs(config); console.log(JSON.stringify(config, null, 2)); console.log("\n--- Recommended AGENTS.md rules ---"); console.log(memoryRules); }
 else if (command === "targets") { for (const t of targets) console.log(`${t.id.padEnd(14)} ${t.kind.padEnd(7)} ${t.scope.padEnd(8)} ${t.label}`); }
 else if (command === "install" || command === "uninstall") {
@@ -32,8 +49,8 @@ else if (command === "install" || command === "uninstall") {
   }
 }
 else if (command === "import") {
-  if (subcommand === "list") { const config = loadConfig(); const db = new MemoryDatabase(config); console.log(JSON.stringify(db.importStatus(), null, 2)); db.close(); }
-  else if (subcommand === "status") { const importId = process.argv[4] ?? ""; if (!importId) { console.error("import id required"); process.exitCode = 1; } else { const config = loadConfig(); const db = new MemoryDatabase(config); console.log(JSON.stringify(db.importStatus(importId), null, 2)); db.close(); } }
+  if (subcommand === "list") { const config = loadConfig(); const db = new MemoryDatabase(config, { skipBackup: true }); console.log(JSON.stringify(db.importStatus(), null, 2)); db.close(); }
+  else if (subcommand === "status") { const importId = process.argv[4] ?? ""; if (!importId) { console.error("import id required"); process.exitCode = 1; } else { const config = loadConfig(); const db = new MemoryDatabase(config, { skipBackup: true }); console.log(JSON.stringify(db.importStatus(importId), null, 2)); db.close(); } }
   else if (subcommand === "rollback") { const importId = process.argv[4] ?? ""; const confirm = process.argv.includes("--confirm"); if (!importId || !confirm) { console.error("usage: remme import rollback <import-id> --confirm"); process.exitCode = 1; } else { const config = loadConfig(); const db = new MemoryDatabase(config); const result = db.rollbackImport(importId); console.log(JSON.stringify({ importId, ...result }, null, 2)); db.close(); } }
   else if (subcommand === "types") { console.log(JSON.stringify(availableImporters(), null, 2)); }
   else {

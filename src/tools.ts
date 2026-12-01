@@ -12,10 +12,20 @@ import { refreshWarningIndex } from "./triggers.ts";
 import { DEFAULT_TTL_MINUTES, MAX_TTL_MINUTES, MESSAGE_TYPES, canonicalAgent, normalizeRecipient, projectNameOf, refreshInboxIndex, type MessageType } from "./mailbox.ts";
 
 let state: { config: Config; db: MemoryDatabase } | null = null;
-export function closeMemoryStore(): void { state?.db.close(); state = null; }
+let clientAgent: string | null = null;
+export function setClientAgent(name: string): void {
+  const normalized = canonicalAgent(name);
+  if (!normalized || normalized === "unknown") return;
+  clientAgent = normalized;
+  if (state && !process.env.REMME_AGENT && state.config.agent === "unknown") {
+    state.config.agent = clientAgent;
+  }
+}
+export function closeMemoryStore(): void { state?.db.close(); state = null; clientAgent = null; }
 function getState() {
   if (!state) {
     const config = loadConfig();
+    if (!process.env.REMME_AGENT && config.agent === "unknown" && clientAgent) config.agent = clientAgent;
     ensureConfigDirs(config);
     const db = new MemoryDatabase(config);
     try { db.sync(); state = { config, db }; } catch (error) { db.close(); throw error; }
@@ -65,6 +75,7 @@ function searchFilters(args: Record<string, unknown>): SearchFilters {
     if (args[key] !== undefined) filters[key] = requiredString(args, key);
   }
   if (args.outcome !== undefined) filters.outcome = parseOutcome(args.outcome);
+  if (args.includeObsolete === true) filters.includeObsolete = true;
   if (args.filesModified !== undefined) filters.filesModified = requiredString(args, "filesModified");
   if (args.evidenceRef !== undefined) filters.evidenceRef = requiredString(args, "evidenceRef");
   for (const key of ["dateFrom", "dateTo"] as const) {

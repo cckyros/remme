@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { parseMarkdown } from "../../src/chunker.ts";
 
 async function call(child: ChildProcessWithoutNullStreams, id: number, name: string, args: Record<string, unknown>, timeoutMs = 30000): Promise<any> {
@@ -308,4 +308,81 @@ test("MCP Plan 2: short-term agent_send/agent_check/agent_reply lifecycle never 
     // Still zero files in memory/.
     assert.deepEqual((await request("memory_list", {})).files, []);
   });
+});
+
+test("MCP identity: initialize clientInfo.name sets agent fallback and completes direct-mail consumption", async () => {
+  const root = mkdtempSync(join(tmpdir(), "remme-mcp-ident-"));
+  writeFileSync(join(root, "config.json"), JSON.stringify({ dbPath: join(root, "memory.db"), memoryDir: join(root, "memory"), importsDir: join(root, "imports") }));
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root, REMME_CONFIG: join(root, "config.json"), REMME_DISABLE_EMBEDDING: "1" };
+  delete env.REMME_AGENT;
+  const child = spawn(process.execPath, ["dist/cli.js", "mcp"], { env, stdio: ["pipe", "pipe", "pipe"] });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  try {
+    // Send initialize carrying clientInfo.name (Devin Desktop -> canonical "devin").
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", clientInfo: { name: "Devin Desktop", version: "1.0" } } }) + "\n");
+    await new Promise((r) => setTimeout(r, 150));
+
+    const written = JSON.parse((await call(child, 2, "memory_write", { content: "Identity provenance check" })).result.content[0].text);
+    const read = JSON.parse((await call(child, 3, "memory_read", { path: written.path })).result.content[0].text);
+    assert.equal(parseMarkdown(read.content).metadata.agent, "devin");
+
+    // Direct mail to devin is visible via bare agent_check() and actually clears inbox-index.json.
+    const sent = JSON.parse((await call(child, 4, "agent_send", { from: "claude", to: "devin", type: "handoff", subject: "Take over", body: "Ready" })).result.content[0].text);
+    const checked = JSON.parse((await call(child, 5, "agent_check", {})).result.content[0].text);
+    assert.equal(checked.count, 1);
+    assert.equal(checked.messages[0].id, sent.id);
+    assert.equal(checked.messages[0].status, "delivered");
+    // Direct mail consumed by its addressee is removed from inbox-index.json.
+    const index = JSON.parse(readFileSync(join(root, "inbox-index.json"), "utf8"));
+    assert.equal(index.entries.length, 0);
+  } finally { child.kill(); await closed; rmSync(root, { recursive: true, force: true }); }
+});
+
+test("MCP memory: search excludes obsolete and superseded by default unless requested", async () => {
+  await withStore(async (request) => {
+    const active = await request("memory_write", { content: "legacytoken active approach", status: "verified" });
+    const old1 = await request("memory_write", { content: "legacytoken old obsolete approach", status: "obsolete" });
+    const old2 = await request("memory_write", { content: "legacytoken superseded approach", status: "superseded" });
+
+    const def = await request("memory_search", { query: "legacytoken" });
+    assert.deepEqual(def.results.map((r: any) => r.path), [active.path]);
+
+    const all = await request("memory_search", { query: "legacytoken", includeObsolete: true });
+    assert.equal(all.results.length, 3);
+
+    const onlyObs = await request("memory_search", { query: "legacytoken", status: "obsolete" });
+    assert.deepEqual(onlyObs.results.map((r: any) => r.path), [old1.path]);
+
+    // memory_list still returns all files regardless of status.
+    const listed = await request("memory_list", {});
+    assert.equal(listed.files.length, 3);
+    assert.ok(listed.files.includes(old2.path));
+  });
+});
+
+test("CLI status skips .bak backup and reindex refreshes warnings-index.json + inbox-index.json", () => {
+  const root = mkdtempSync(join(tmpdir(), "remme-cli-ops-"));
+  const cfgPath = join(root, "config.json");
+  const dbPath = join(root, "memory.db");
+  const memDir = join(root, "memory");
+  mkdirSync(join(memDir, "2026-12"), { recursive: true });
+  writeFileSync(cfgPath, JSON.stringify({ dbPath, memoryDir: memDir, importsDir: join(root, "imports") }));
+  writeFileSync(join(memDir, "2026-12", "pit.md"),
+    '---\nimportance: 8\ntags: []\nknowledgeType: "pitfall"\nstatus: "verified"\ntriggerKeywords: ["boom"]\n---\n\nWatch out for boom\n');
+  const env = { ...process.env, HOME: root, USERPROFILE: root, REMME_CONFIG: cfgPath };
+  try {
+    // First status creates memory.db, second status must NOT create memory.db.bak.
+    assert.equal(spawnSync(process.execPath, ["dist/cli.js", "status"], { env, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync(process.execPath, ["dist/cli.js", "status"], { env, encoding: "utf8" }).status, 0);
+    assert.equal(existsSync(`${dbPath}.bak`), false);
+
+    // reindex rebuilds both warnings-index.json and inbox-index.json.
+    const rx = spawnSync(process.execPath, ["dist/cli.js", "reindex"], { env, encoding: "utf8" });
+    assert.equal(rx.status, 0, rx.stderr);
+    const warnings = JSON.parse(readFileSync(join(root, "warnings-index.json"), "utf8"));
+    assert.equal(warnings.entries.length, 1);
+    assert.equal(warnings.entries[0].triggers.keywords[0], "boom");
+    const inbox = JSON.parse(readFileSync(join(root, "inbox-index.json"), "utf8"));
+    assert.deepEqual(inbox.entries, []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

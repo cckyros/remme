@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { cosine } from "./embedding.ts";
@@ -10,7 +10,7 @@ import * as sqliteVec from "sqlite-vec";
 
 export interface DbRow { id: number; path: string; text: string; embedding: Buffer | null; start_line: number; end_line: number; importance: number; tags: string; status: string; knowledge_type: string | null; project: string | null; agent: string; created: string; origin: string; import_id: string | null; source_id: number | null; category: string | null; original_path: string | null; original_record_id: string | null; embedding_dims: number | null; embedding_model: string | null; run_id: string | null; task_id: string | null; outcome: string | null; files_modified: string; evidence_ref: string | null; }
 
-export interface SearchFilters { project?: string; agent?: string; knowledgeType?: string; status?: string; tags?: string[]; dateFrom?: string; dateTo?: string; entity?: string; runId?: string; taskId?: string; outcome?: MessageOutcome; filesModified?: string; evidenceRef?: string; }
+export interface SearchFilters { project?: string; agent?: string; knowledgeType?: string; status?: string; includeObsolete?: boolean; tags?: string[]; dateFrom?: string; dateTo?: string; entity?: string; runId?: string; taskId?: string; outcome?: MessageOutcome; filesModified?: string; evidenceRef?: string; }
 
 // recipients: normalized address set (e.g. ["devin","@all","project:remme","run:r1"]);
 // "*" or undefined = no address filter. consumer: canonical agent name recorded
@@ -28,15 +28,19 @@ export class MemoryDatabase {
   private syncDirty = true;
   private lastQuickSyncMs = 0;
   private static readonly QUICK_SYNC_MIN_INTERVAL_MS = 5000;
-  constructor(config: Config) {
+  constructor(config: Config, options: { skipBackup?: boolean } = {}) {
     this.config = config;
-    const backup = existsSync(config.dbPath) && process.env.REMME_SKIP_BACKUP !== "1";
+    const backup = !options.skipBackup && existsSync(config.dbPath) && process.env.REMME_SKIP_BACKUP !== "1";
     this.db = new Database(config.dbPath);
     try {
       if (backup) {
         const temporary = `${config.dbPath}.bak.${process.pid}.${randomUUID()}.tmp`;
-        writeFileSync(temporary, this.db.serialize());
-        renameSync(temporary, `${config.dbPath}.bak`);
+        try {
+          writeFileSync(temporary, this.db.serialize());
+          renameSync(temporary, `${config.dbPath}.bak`);
+        } catch {
+          if (existsSync(temporary)) { try { rmSync(temporary, { force: true }); } catch { /* ignore */ } }
+        }
       }
       this.db.pragma("journal_mode = WAL");
       this.db.pragma("foreign_keys = ON");
@@ -241,10 +245,13 @@ export class MemoryDatabase {
     const { sql, values } = this.filterSql(filters);
     return (this.db.prepare(`SELECT DISTINCT c.path FROM memory_chunks c WHERE ${sql} ORDER BY c.path LIMIT ?`).all(...values, boundedLimit(limit, 1000)) as { path: string }[]).map((row) => row.path);
   }
-  private filterSql(filters: SearchFilters): { sql: string; values: string[] } {
+  private filterSql(filters: SearchFilters, excludeInactive = false): { sql: string; values: string[] } {
     const clauses: string[] = ["1=1"]; const values: string[] = [];
     for (const [key, column] of [["project", "project"], ["agent", "agent"], ["knowledgeType", "knowledge_type"], ["status", "status"], ["runId", "run_id"], ["taskId", "task_id"], ["outcome", "outcome"]] as const) {
       if (filters[key] !== undefined) { clauses.push(`c.${column} = ?`); values.push(filters[key]); }
+    }
+    if (excludeInactive && filters.status === undefined && !filters.includeObsolete) {
+      clauses.push("c.status NOT IN ('obsolete', 'superseded')");
     }
     for (const tag of filters.tags ?? []) { clauses.push("EXISTS (SELECT 1 FROM json_each(c.tags) WHERE value = ?)"); values.push(tag); }
     if (filters.entity !== undefined) { clauses.push("EXISTS (SELECT 1 FROM json_each(c.entities) WHERE value = ?)"); values.push(filters.entity); }
@@ -269,7 +276,7 @@ export class MemoryDatabase {
   addRelation(source: number, type: string, target: number, agent: string): void { this.db.prepare("INSERT OR REPLACE INTO memory_relations VALUES (?,?,?,?,?)").run(source, type, target, agent, new Date().toISOString()); }
   addProvenance(memoryId: number, event: string, agent: string, sourceId: number | null, note = ""): void { this.db.prepare("INSERT INTO memory_provenance(memory_id,event_type,agent,timestamp,source_id,note) VALUES (?,?,?,?,?,?)").run(memoryId, event, agent, new Date().toISOString(), sourceId, note); }
   searchText(query: string, filters: SearchFilters = {}, limit = 100): { row: DbRow; score: number }[] {    if (!query.trim()) return [];
-    const { sql, values } = this.filterSql(filters); const count = boundedLimit(limit, 100);
+    const { sql, values } = this.filterSql(filters, true); const count = boundedLimit(limit, 100);
     const tokens = [...new Set(query.trim().split(/\s+/).filter(Boolean).flatMap(segmentCjkToken))];
     if (tokens.some((token) => [...token].length < 3)) {
       // Short tokens (<3 codepoints, common in CJK 2-char words) cannot use
@@ -291,7 +298,7 @@ export class MemoryDatabase {
   }
   searchVector(query: Float32Array, filters: SearchFilters = {}, limit = 100, model = this.config.embeddingModel): { row: DbRow; score: number }[] {
     if (!query.length || !query.every(Number.isFinite)) return [];
-    const { sql, values } = this.filterSql(filters);
+    const { sql, values } = this.filterSql(filters, true);
     const buffer = Buffer.from(query.buffer, query.byteOffset, query.byteLength);
     const execute = (expression: string) => {
       const rows = this.db.prepare(`SELECT c.*, ${expression} AS score FROM memory_chunks c WHERE c.embedding IS NOT NULL AND c.embedding_dims = ? AND c.embedding_model = ? AND length(c.embedding) = ? AND ${sql} ORDER BY score DESC, c.id LIMIT ?`)

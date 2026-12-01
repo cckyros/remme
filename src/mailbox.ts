@@ -63,10 +63,25 @@ export interface InboxMatchContext {
   nowMs?: number;
 }
 
+const AGENT_ALIASES: Record<string, string> = {
+  "claude-code": "claude",
+  "claude code": "claude",
+  "antigravity-cli": "antigravity",
+  "antigravity-ide": "antigravity",
+  "google-antigravity": "antigravity",
+  "agy": "antigravity",
+  "devin-cli": "devin",
+  "devin-desktop": "devin",
+  "devin desktop": "devin",
+  "codex-cli": "codex",
+  "openai-codex": "codex",
+  "cursor-agent": "cursor",
+  "opencode-cli": "opencode",
+};
+
 export function canonicalAgent(name: string): string {
   const cleaned = name.trim().toLowerCase();
-  if (cleaned === "claude-code") return "claude";
-  return cleaned;
+  return AGENT_ALIASES[cleaned] ?? cleaned;
 }
 
 export function normalizeRecipient(value: string): string {

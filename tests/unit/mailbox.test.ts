@@ -48,6 +48,10 @@ function entry(over: Partial<InboxSummary> = {}): InboxSummary {
 test("canonicalAgent & normalizeRecipient: aliases, prefixes and validation", () => {
   assert.equal(canonicalAgent("Claude-Code"), "claude");
   assert.equal(canonicalAgent("  Devin "), "devin");
+  assert.equal(canonicalAgent("Devin Desktop"), "devin");
+  assert.equal(canonicalAgent("antigravity-cli"), "antigravity");
+  assert.equal(canonicalAgent("agy"), "antigravity");
+  assert.equal(canonicalAgent("codex-cli"), "codex");
   assert.equal(normalizeRecipient("CLAUDE-CODE"), "claude");
   assert.equal(normalizeRecipient("@ALL"), "@all");
   assert.equal(normalizeRecipient("PROJECT:Remme"), "project:remme");

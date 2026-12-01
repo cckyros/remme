@@ -26,11 +26,13 @@ function command(spec: Spec): string {
   if (spec.platform === "codex" && process.platform === "win32") {
     return `cmd /c ""${process.execPath}" "${hookPath}" ${tail}"`;
   }
-  // Antigravity runs hook commands via `cmd /c` on Windows, which does not
-  // unescape `\\` inside quotes (unlike POSIX sh), so avoid JSON.stringify's
-  // backslash doubling on win32.
+  // Antigravity runs hook commands via `cmd /c` on Windows, which strips outer
+  // quotes when a command starts with `"` and contains another quoted token
+  // (breaking paths with spaces like `C:\Program Files\nodejs\node.exe`), and
+  // does not unescape `\\` inside quotes. Leading `call ` bypasses cmd's
+  // quote-stripping rule while keeping single backslashes intact.
   if (spec.platform === "antigravity" && process.platform === "win32") {
-    return `"${process.execPath}" "${hookPath}" ${tail}`;
+    return `call "${process.execPath}" "${hookPath}" ${tail}`;
   }
   return `${JSON.stringify(process.execPath)} ${JSON.stringify(hookPath)} ${tail}`;
 }
@@ -182,10 +184,10 @@ export function uninstallCodexHooks(file: string, dryRun: boolean): Result {
 
 // ---------------------------------------------------------------- Antigravity
 
-const ANTIGRAVITY_HOOK_KEY = "remme";
-const ANTIGRAVITY_PRETOOL_MATCHER = "edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file";
+export const ANTIGRAVITY_HOOK_KEY = "remme";
+const ANTIGRAVITY_PRETOOL_MATCHER = "edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|mcp_.*";
 
-function antigravityHookBlock(): Record<string, unknown> {
+export function antigravityHookBlock(): Record<string, unknown> {
   return {
     PreToolUse: [
       {

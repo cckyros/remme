@@ -141,8 +141,12 @@ async function main(): Promise<void> {
   const roots = Array.isArray(input.workspace_roots)
     ? input.workspace_roots
     : (Array.isArray(input.workspacePaths) ? input.workspacePaths : []);
-  const cwd = str(input.cwd) ?? str(roots[0])
-    ?? process.env.DEVIN_PROJECT_DIR ?? process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+  const fallbackCwd = process.env.DEVIN_PROJECT_DIR ?? process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+  // Antigravity plugin hooks execute with <plugin-root> as process.cwd(); if
+  // the payload omitted both cwd and workspacePaths, do not misidentify the
+  // plugin folder (.../plugins/remme) as the user's active project.
+  const pluginCwd = platform === "antigravity" && /[\\/]plugins[\\/]remme[\\/]?$/i.test(fallbackCwd);
+  const cwd = str(input.cwd) ?? str(roots[0]) ?? (pluginCwd ? "" : fallbackCwd);
   const entries = warningsForHook(config);
   const inbox = event === "prompt" && platform !== "cursor" ? readInboxIndex(config) : [];
   if (!entries.length && !inbox.length) { noop(platform, event); return; }

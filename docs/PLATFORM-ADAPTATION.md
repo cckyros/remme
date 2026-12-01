@@ -4,7 +4,7 @@
 
 remme 需要作为一个 MCP 插件适配到所有主流 AI agent 平台。本文档定义了适配架构、目标平台清单、每个平台的适配策略，以及实现路径。
 
-> **范围说明**：22 个目标均已在 `src/install/targets.ts` 实现（native 8、skill 4、plugin 10）。自动写入的目标由组件测试覆盖配置格式；需要外部 CLI 或手动操作的目标返回具体步骤。各目标的自动化程度见 README 平台表。
+> **范围说明**：23 个目标均已在 `src/install/targets.ts` 实现（native 9、skill 4、plugin 10）。自动写入的目标由组件测试覆盖配置格式；需要外部 CLI 或手动操作的目标返回具体步骤。各目标的自动化程度见 README 平台表。
 
 参考实现：`goal-acceptance`，其框架层（`src/framework/`）提供了完整的插件适配基础设施，业务层（`src/plugin/`）提供身份声明和工具定义。
 
@@ -114,20 +114,21 @@ export interface TargetAdapter {
 
 ## 目标平台清单
 
-### Native 适配器（8 个，已实现）
+### Native 适配器（9 个，已实现）
 
-这些 agent 有自己的 MCP 配置格式，适配器直接写入文档化的配置文件。
+这些 agent 有自己的 MCP 配置格式，适配器直接写入文档化的配置文件，并自动注入 `REMME_AGENT=<targetId>` 环境变量（MCP `initialize` 也会用 `clientInfo.name` 兜底）。
 
 | ID | Label | 配置位置 | 配置格式 | scope |
 |----|-------|---------|---------|-------|
-| `claude` | Claude Code | `.claude/settings.json` | JSON, mcpServers | both |
-| `codex` | Codex | `.codex/config.toml` | TOML, [mcp_servers] | both |
-| `opencode` | OpenCode | `.opencode/config.json` | JSON, mcp.local | project |
-| `qwen` | Qwen CLI | `~/.qwen/config.json` | JSON, mcpServers | global |
-| `reasonix` | Reasonix | `~/.reasonix/config.json` | JSON, mcpServers | global |
-| `kilo` | Kilo Code | `.kilo/config.json` | JSON, mcp.local | project |
-| `workbuddy` | WorkBuddy | `~/.workbuddy/config.json` | JSON, mcp.stdio | global |
-| `devin` | Devin | `~/.devin/config.json` | JSON, mcpServers | global |
+| `claude` | Claude Code | `.claude/settings.json` / `~/.claude/settings.json` | JSON, mcpServers | both |
+| `codex` | Codex | `.codex/config.toml` / `~/.codex/config.toml` | TOML, [mcp_servers] | both |
+| `opencode` | OpenCode | `opencode.json` / `<appDir>/opencode/opencode.json` | JSON, mcp.local | both |
+| `qwen` | Qwen Code | `.qwen/settings.json` / `~/.qwen/settings.json` | JSON, mcpServers | both |
+| `reasonix` | Reasonix | `.mcp.json` / `<reasonixHome>/config.toml` | JSON / TOML | both |
+| `kilo` | Kilo Code | `.kilo/kilo.json` / `~/.config/kilo/kilo.json` | JSON, mcp.local | both |
+| `workbuddy` | WorkBuddy | `.mcp.json` / `~/.codebuddy/.mcp.json` | JSON, mcpServers (stdio) | both |
+| `devin` | Devin | `.devin/mcp_config.json` / `<appDir>/devin/mcp_config.json` | JSON, mcpServers | both |
+| `antigravity` | Antigravity | `.agents/mcp_config.json` / `~/.gemini/config/plugins/remme`（旧版 `~/.gemini/config/mcp_config.json`） | JSON, mcpServers / 原生插件 | both |
 
 ### Skill 适配器（4 个，已实现）
 
@@ -157,7 +158,7 @@ export interface TargetAdapter {
 | `nanoclaw` | NanoClaw | `ncl groups create --template` | global |
 | `other` | Other | 手动指导 | global |
 
-**合计 22 个目标平台，全部已实现于 `src/install/targets.ts`。** 本文档中的 `native-*.ts`、`plugin-agents.ts` 等文件名沿用参考实现 goal-acceptance 的命名；remme 将它们合并在 `src/install/` 下。
+**合计 23 个目标平台，全部已实现于 `src/install/targets.ts`。** 本文档中的 `native-*.ts`、`plugin-agents.ts` 等文件名沿用参考实现 goal-acceptance 的命名；remme 将它们合并在 `src/install/` 下。
 
 ## 适配器实现细节
 
@@ -179,7 +180,7 @@ export interface TargetAdapter {
 }
 ```
 
-**remme 特殊处理**：hook 是可选能力——`install --hooks` 时为 Claude Code 在 `.claude/settings.json` 写 hooks，为 Devin 写 `.devin/hooks.v1.json`（项目级）或 `config.json` 的 hooks 键（全局）；Cursor 写 `~/.cursor/hooks.json`（`version: 1` + 扁平条目）；Codex 写 `.codex/hooks.json` 或 `~/.codex/hooks.json`（Claude 式嵌套条目，需 `/hooks` 信任后生效）；OpenCode 在 `.opencode/plugins/`（项目）或 `~/.config/opencode/plugins/`（全局）生成 `remme.js` V2 插件。其余目标不写 hook。默认只写 MCP 配置 + skill。
+**remme 特殊处理**：hook 是可选能力——`install --hooks` 时为 Claude Code 在 `.claude/settings.json` 写 hooks，为 Devin 写 `.devin/hooks.v1.json`（项目级）或 `config.json` 的 hooks 键（全局）；Cursor 写 `~/.cursor/hooks.json`（`version: 1` + 扁平条目）；Codex 写 `.codex/hooks.json` 或 `~/.codex/hooks.json`（Claude 式嵌套条目，需 `/hooks` 信任后生效）；OpenCode 在 `.opencode/plugins/`（项目）或 `~/.config/opencode/plugins/`（全局）生成 `remme.js` V2 插件；Antigravity 写命名 hook 块（项目级 `.agents/hooks.json`，全局级随原生插件落入 `~/.gemini/config/plugins/remme/hooks.json` 或旧版 `~/.gemini/config/hooks.json`）。其余目标不写 hook。默认只写 MCP 配置 + skill。
 
 ### 2. Codex（`native-codex.ts`）
 
@@ -245,29 +246,38 @@ openclaw-dist/ — OpenClaw 编译产物
 
 **安装方式**：复制 skill 到 `.trae/skills/remme/`，返回 `manual` 状态 + GUI 导入指导（Trae 是 IDE，无 CLI）。
 
-### 7. Devin（`native-cliagents.ts`）
+### 7. Devin（`src/install/targets.ts`）
 
-**配置位置**：`~/.devin/config.json`
-**配置格式**：JSON, mcpServers（与 Claude Code 相同格式）
+**配置位置**：项目级 `.devin/mcp_config.json` + `.devin/hooks.v1.json`；全局级 `<appDir>/devin/mcp_config.json` + `<appDir>/devin/config.json`（Windows 为 `%APPDATA%\devin\`，Unix 为 `~/.config/devin/`）
+**配置格式**：JSON, `mcpServers.remme`（带 `env.REMME_AGENT = "devin"`）
+
+### 8. Antigravity（`src/install/targets.ts` + `src/install/hooks.ts`）
+
+**项目级**（`--scope project`）：写 `.agents/mcp_config.json`（`mcpServers.remme`，带 `env.REMME_AGENT = "antigravity"`）、`.agents/skills/remme/SKILL.md` 及可选 `.agents/hooks.json`。
+
+**全局级**（`--scope global`，按版本双形态）：
+- **新版（原生插件，检测到 `agy` CLI 或 `~/.gemini/config/plugins`）**：物化 `~/.remme/plugin-antigravity` 并复制到 `~/.gemini/config/plugins/remme`（检查 `.remme-managed` 避免覆盖用户自建插件），包含 `plugin.json`、`skills/remme/SKILL.md`、`rules/AGENTS.md`（always-on 规则）、`mcp_config.json`（原生加载器，绝对路径 `node`）、`mcp.json`（Agent Plugins spec 模式，裸 `node` + `type: "stdio"`）及可选 `hooks.json`（不传 `--hooks` 时清理目标中残留的 `hooks.json`）；同时迁移清除 `~/.gemini/config/` 下 remme 自有的旧 `mcp_config.json`/`hooks.json`/全局 skill 条目。
+- **旧版（无插件加载器）**：直接写 `~/.gemini/config/mcp_config.json`、`~/.gemini/config/skills/remme/SKILL.md` 及可选 `~/.gemini/config/hooks.json`。
+
+**坑警示 + 信箱 hook**（`--hooks`）：顶层命名 hook 键 `"remme"`，`PreToolUse` 为分组结构（`matcher` 覆盖 `edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|mcp_.*`），`PreInvocation` 为扁平处理器数组（`PostToolUse` 在 Antigravity 中无法注入上下文故不挂载）。stdin 为 camelCase（`conversationId`/`workspacePaths`/`lastUserInput`/`toolCall.args`），输出为 `{"decision":"deny"|"allow",...}` 和 `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}`。**Windows**：Antigravity 通过 `cmd /c` 执行 hook 命令，以 `call "<node>" "<hook.js>" remme-hook …` 避免含空格路径被 `cmd /c` 剥离引号并保持单反斜杠。
 
 ## 框架层组件
 
-> 当前实现：`src/install/shared.ts`（安全写入、JSON 路径合并、文本块、skill、plugin 物化、CLI 探测）与 `src/install/targets.ts`（22 个适配器）。旧的 `src/framework/`（5 目标桩实现）已删除，由 `src/install/` 取代。
+> 当前实现：`src/install/shared.ts`（安全写入、JSON 路径合并、文本块、skill、plugin 物化、CLI 探测）与 `src/install/targets.ts`（23 个适配器）。旧的 `src/framework/`（5 目标桩实现）已删除，由 `src/install/` 取代。
 
-### CLI 命令（`cli.ts`）
+### CLI 命令（`src/cli.ts` 实际实现）
 
 ```
-remme install [--target <id>] [--scope project|global|both] [--dry-run] [--non-interactive]
-remme uninstall [--target <id>] [--scope ...] [--dry-run]
-remme config get [key]
-remme config set <key> <value> [--global]
-remme mcp                    # 启动 stdio MCP server
-remme doctor                 # 诊断检查
-remme version
-remme init                   # 交互式初始化（remme 扩展）
-remme reindex                # 重建索引（remme 扩展）
-remme status                 # 索引状态（remme 扩展）
-remme restore                # 从备份恢复（remme 扩展）
+remme mcp                                                               # 启动 stdio MCP server（默认命令）
+remme targets                                                           # 列出全部 23 个安装目标
+remme install --target <id,...|all> [--scope project|global] [--dir <path>] [--dry-run] [--hooks]
+remme uninstall --target <id,...|all> [--scope project|global] [--dir <path>] [--dry-run]
+remme init                                                              # 打印生效配置和推荐 AGENTS.md 规则
+remme status                                                            # 索引与未读信箱状态（只读，不触发 .bak）
+remme reindex                                                           # 重建 SQLite 索引并同步刷新 warnings/inbox JSON 缓存
+remme embed                                                             # 补齐缺失的 chunk embeddings
+remme import <markdown|openclaw> --source <dir> [--db <path>] [--embedding skip|auto|reuse|rebuild] [--dry-run]
+remme import list | status <id> | rollback <id> --confirm | types
 ```
 
 `install` 无 `--target` 时进入向导模式，自动检测已安装的 agent，让用户多选要适配的平台。
@@ -402,8 +412,8 @@ src/plugin/openclaw-plugin.ts → openclaw-dist/  [remme 按需]
 
 - `src/plugin/manifest.ts` — remme 身份声明（见上文）
 - `src/plugin/tools.ts` — MCP 工具定义（规划 11 个：search/write/update/promote/link/read/list/restore/import/import_status/import_rollback；当前实现位于 `src/tools.ts`）
-- `src/install/targets.ts` — 适配器注册（22 个，已完成）
-- native / skill / plugin 适配器：已完成（8 + 4 + 10）
+- `src/install/targets.ts` — 适配器注册（23 个，已完成）
+- native / skill / plugin 适配器：已完成（9 + 4 + 10）
 - `src/install/shared.ts` — 共享 helpers
 
 ### 阶段 3：核心功能实现
@@ -440,7 +450,7 @@ src/plugin/openclaw-plugin.ts → openclaw-dist/  [remme 按需]
 
 ## 与 SPEC.md 的关系
 
-本文档是 SPEC.md 的扩展，专注于"全平台插件适配"层面。SPEC.md 定义 remme 的核心功能（记忆存储、搜索、embedding），本文档定义目标适配架构和当前/后续平台范围。22 个目标均已实现；实机验证范围见 README 平台表。
+本文档是 SPEC.md 的扩展，专注于"全平台插件适配"层面。SPEC.md 定义 remme 的核心功能（记忆存储、搜索、embedding），本文档定义目标适配架构和当前/后续平台范围。23 个目标均已实现；实机验证范围见 README 平台表。
 
 SPEC.md 中的配置系统（`~/.remme/config.json`）与本适配框架的配置系统统一：manifest.config 声明字段，`config.ts` 处理优先级，CLI 的 `config get/set` 命令操作。
 

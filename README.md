@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node ≥22.18](https://img.shields.io/badge/node-%3E%3D22.18-339933)](package.json)
-[![Agent targets: 22](https://img.shields.io/badge/agent%20targets-22-informational)](#platform-support)
+[![Agent targets: 23](https://img.shields.io/badge/agent%20targets-23-informational)](#platform-support)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -28,7 +28,7 @@ Three layers, each replaceable:
 |-------|-----------|-----|
 | **Markdown** | One `.md` file per memory, YAML frontmatter for metadata | Source of truth. Human-readable, git-friendly, survives any tool |
 | **SQLite** | FTS5 keyword index + optional local embeddings (sqlite-vec / Transformers.js) | Rebuildable search index. Delete it and `reindex` rebuilds it from the Markdown |
-| **MCP** | One stdio server exposing 14 tools | The same memory plugs into 22 agent clients |
+| **MCP** | One stdio server exposing 14 tools | The same memory plugs into 23 agent clients |
 
 Alongside durable memory sits a **short-term mailbox**: `agent_messages` rows in SQLite plus an `inbox-index.json` mirror let concurrent agents hand off work and ask each other questions. Messages expire by TTL and are never written to `memory/*.md` — only outcomes worth keeping become memories.
 
@@ -89,12 +89,14 @@ git clone https://github.com/cckyros/remme.git
 cd remme
 npm install
 npm run build
-node dist/cli.js targets          # see all 22 targets
+node dist/cli.js targets          # see all 23 targets
 node dist/cli.js install --target claude,codex --dir /path/to/your/project --dry-run
 node dist/cli.js install --target claude,codex --dir /path/to/your/project
 ```
 
 `install` writes absolute `node` + `dist/cli.js` entries, so the clone must stay where it is. Re-running install is idempotent; `uninstall --target <id>` removes only what remme wrote.
+
+Antigravity supports both scopes and both generations: at `--scope project` it writes `.agents/mcp_config.json`, `.agents/skills/remme/SKILL.md`, and optional `.agents/hooks.json`. At `--scope global`, when the `agy` CLI (on `PATH` or `~/.gemini/bin/agy`) or `~/.gemini/config/plugins` is present, remme installs as a **native plugin** at `~/.gemini/config/plugins/remme` — one bundle carrying the skill, `rules/AGENTS.md`, the MCP server (both `mcp.json` spec and `mcp_config.json` native forms), and optional `hooks.json` — and migrates legacy `mcp_config.json`/`hooks.json`/global skill entries out of `~/.gemini/config` (with `.bak` backups). Manage it afterwards with `agy plugin list|disable|enable|uninstall`. On older Antigravity versions without the plugin loader, remme writes `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/remme/SKILL.md`, and optional `hooks.json` directly.
 
 ### Option 2: AI install
 
@@ -104,9 +106,15 @@ Paste this into your AI coding agent (Claude Code, Codex, Cursor, Devin, ...):
 Install remme from https://github.com/cckyros/remme on this machine.
 1. Clone the repository, then run `npm install` and `npm run build` inside it.
 2. Run `node dist/cli.js targets` and show me the list.
-3. Ask me which agents and which project directory to use.
-4. Run `node dist/cli.js install --target <ids> --dir <project> --dry-run`, show me the planned changes, and only run it without --dry-run after I confirm.
-5. Verify the MCP server with `node dist/cli.js status`, then tell me what changed and how to uninstall.
+3. Detect which agent I am running as. Ask me which agents to install into,
+   whether to use project scope (--dir <project>) or global scope (--scope global),
+   and whether to add pitfall-warning hooks (--hooks; supported for claude, devin,
+   cursor, codex, opencode and antigravity).
+4. Run `node dist/cli.js install --target <ids> [--scope global | --dir <project>] [--hooks] --dry-run`,
+   show me the planned changes, and only run it without --dry-run after I confirm.
+   The installer wires per-agent identity (REMME_AGENT) automatically.
+5. Verify with `node dist/cli.js status`, remind me to restart this agent so the
+   MCP server loads, then tell me what changed and how to uninstall.
 Never store secrets in memories.
 ```
 
@@ -149,6 +157,7 @@ Any stdio MCP client can run remme directly:
 | `kilo` | Kilo Code | native | project / global | Automatic: `mcp.remme` in `kilo.json` + shared skill |
 | `workbuddy` | WorkBuddy | native | project / global | Automatic: `.mcp.json` entry + skill |
 | `devin` | Devin | native | project / global | Automatic: `mcpServers.remme` in `mcp_config.json` + shared skill |
+| `antigravity` | Antigravity | native | project / global | Automatic: `.agents/mcp_config.json` + skill (project) or native plugin at `~/.gemini/config/plugins/remme` / legacy `~/.gemini/config` (global) |
 | `trae` | Trae | skill | project | Skill copied; MCP added by hand in the IDE |
 | `pi` | pi | skill | project | Shared skill; MCP only when an MCP adapter extension is present |
 | `omp` | Oh My Pi | skill | project | Shared skill; MCP by hand |
